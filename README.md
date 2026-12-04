@@ -121,8 +121,8 @@ If it shows `unauthorized`, unlock the phone and accept the debugging prompt. If
 ### 3.1 Get the code into VS Code
 
 ```bash
-git clone <your-repository-url> phil
-cd phil
+git clone https://github.com/davidaluu/Phil.git
+cd Phil
 code .        # opens the folder in VS Code
 ```
 

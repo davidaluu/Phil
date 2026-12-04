@@ -22,6 +22,9 @@ dist/
 .mypy_cache/
 .ruff_cache/
 
+# Private architecture report
+/NATIVE_MACOS_ARCHITECTURE.md
+
 # Logs
 *.log
 logs/
