@@ -1,0 +1,51 @@
+# Phil settings
+
+Set these values in `.env` or as environment variables. When both are set,
+environment variables take precedence. Defaults and validation limits below
+match the settings loader in `phil/config.py`.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `API_KEY` | *(required)* | API key for the configured provider |
+| `API_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API endpoint |
+| `MODEL_NAME` | `gpt-4o-mini` | Fallback model for planning, actions, summaries, and vision |
+| `PLANNER_MODEL_NAME` | *(= `MODEL_NAME`)* | Model used to create and revise plans |
+| `AGENT_MODEL_NAME` | *(= `MODEL_NAME`)* | Model used to choose actions |
+| `JSON_MODE` | `true` | Request JSON-only model responses |
+| `TEMPERATURE` | *(provider default)* | Optional model temperature (0–2) |
+| `REQUEST_TIMEOUT` | `60` | API request timeout in seconds (minimum 1) |
+| `MAX_RETRIES` | `2` | API client retries (0–10) |
+| `DEVICE_SERIAL` | *(auto)* | Device serial; required when multiple phones are connected |
+| `ADB_PATH` | `adb` | Path or command name for the ADB executable |
+| `USE_UIAUTOMATOR2` | `true` | Prefer uiautomator2; `false` uses plain ADB |
+| `IGNORED_PACKAGES` | `com.android.systemui` | Comma-separated packages omitted from the screen tree; `none` omits none |
+| `MAX_STEPS` | `30` | Maximum actions per task (1–500) |
+| `MAX_PLAN_STEPS` | `20` | Maximum entries in a plan (1–100) |
+| `MAX_REPLAN_ATTEMPTS` | `3` | Maximum replans per task (0–20) |
+| `MAX_VERIFICATION_ATTEMPTS` | `3` | Maximum completion-verification attempts (1–20) |
+| `STABILIZE_DELAY` | `1.0` | Base delay after actions, in seconds (0–10) |
+| `SHORTCUTS_DIR` | `shortcuts` | Folder for saved shortcut JSON files |
+| `SHORTCUT_OVERLAP` | `0.75` | Minimum matching screen-key fraction to replay a shortcut step (0–1) |
+| `CONFIRM_RISKY` | `true` | Ask before risky actions and model-requested confirmations |
+| `ALWAYS_SEND_FULL_TREE` | `false` | Send the full screen tree on every model step |
+| `OVERLAP_THRESHOLD` | `0.4` | Below this shared-element fraction, treat the screen as new (0–1) |
+| `STUCK_THRESHOLD` | `4` | Repeated actions without a screen change before stopping (1–50) |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
+| `LOG_FILE` | *(none)* | Optional rotating log file |
+| `RECORDS_DIR` | `records` | Folder for local run-record JSON files |
+| `REPORTS_DIR` | `reports` | Default folder for generated HTML reports |
+| `RUN_SUMMARY` | `failed` | AI summaries for `failed`, `every`, or `never` runs |
+| `SUMMARY_MODEL_NAME` | *(= `MODEL_NAME`)* | Optional model for AI run summaries |
+| `HIDE_PRIVATE_TEXT` | `false` | Hide typed and on-screen text in new run records |
+| `RETENTION_DAYS` | `7` | Read by configuration, but automatic run-record cleanup is not currently applied |
+| `TIME_FORMAT` | `24` | Clock format in reports: `24` or `12` |
+| `REPORT_OUTPUT_DIR` | *(uses `REPORTS_DIR`)* | Optional report destination override |
+| `VISION_ENABLED` | `false` | Enable optional screenshot input to model requests |
+| `VISION_MODEL_NAME` | *(= `AGENT_MODEL_NAME`, then `MODEL_NAME`)* | Model used for requests that include an image |
+| `VISION_MAX_SIZE` | `1024` | Maximum screenshot side in pixels (256–2048) |
+| `VISION_JPEG_QUALITY` | `70` | JPEG quality (30–95) |
+| `VISION_MIN_ELEMENTS` | `3` | Request a screenshot when the pruned tree has fewer elements (0–1000) |
+| `VISION_FAILURE_STREAK` | `2` | Request a screenshot after consecutive failures or repeated actions (1–50) |
+| `VISION_MAX_PER_RUN` | `3` | Screenshot-attempt limit per task (0–20) |
+| `VISION_VERIFY_DONE` | `false` | Currently parsed but unused; changing it does not affect completion verification |
+| `VISION_SAVE_DIR` | *(none)* | Save prepared screenshots here when set; otherwise they are not saved |

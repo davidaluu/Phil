@@ -15,28 +15,37 @@ Built by **David Aluu**. Released under the [MIT License](LICENSE).
 
 > This is the pure-Python, ADB-based edition of Phil. The original ran as an Android app plus a Node server. Here, a single Python program on your computer does both jobs and talks to the phone over USB or Wi-Fi.
 
+## Quick start
+
+1. Install Python 3.10+ and Android Platform-Tools. Enable **USB debugging** on your Android phone, connect it, then check `adb devices` shows it as `device`.
+2. Clone Phil and enter the project folder:
+   ```bash
+   git clone https://github.com/davidaluu/Phil.git
+   cd Phil
+   ```
+3. Create a virtual environment with `python -m venv .venv` (Windows) or `python3 -m venv .venv` (macOS/Linux). Activate it with `.venv\Scripts\Activate.ps1` (PowerShell), `.venv\Scripts\activate.bat` (Windows cmd), or `source .venv/bin/activate` (macOS/Linux), then run `python -m pip install -r requirements.txt`.
+4. Copy `.env.example` to `.env` (`cp .env.example .env`, or `Copy-Item .env.example .env` in PowerShell) and set `API_KEY`. The `.env` file is git-ignored.
+5. Run a task with `python main.py "open Settings and turn on dark mode"`, or start interactive mode with `python main.py`.
+
+On Xiaomi, Redmi, and POCO phones, also enable **USB debugging (Security settings)**. For wireless setup and platform-specific ADB installation, see [device setup](#device-setup).
+
 ---
 
 ## Table of contents
 
-1. [How it works](#how-it-works)
-2. [Requirements](#requirements)
-3. [Step 1 — Prepare your phone](#step-1--prepare-your-phone)
-4. [Step 2 — Install ADB on your computer](#step-2--install-adb-on-your-computer)
-5. [Step 3 — Install Phil](#step-3--install-phil)
-6. [Step 4 — Configure your API key](#step-4--configure-your-api-key)
-7. [Step 5 — Your first run](#step-5--your-first-run)
-8. [Operating Phil](#operating-phil)
-9. [Writing good tasks](#writing-good-tasks)
-10. [Reading the terminal output](#reading-the-terminal-output)
-11. [Logging and error reporting](#logging-and-error-reporting)
-12. [All settings](#all-settings)
-13. [Safety and privacy](#safety-and-privacy)
-14. [Troubleshooting](#troubleshooting)
-15. [Limitations and differences from the Android app](#limitations-and-differences-from-the-android-app)
-16. [Under the hood](#under-the-hood)
-17. [Development and tests](#development-and-tests)
-18. [License](#license)
+1. [Quick start](#quick-start)
+2. [How it works](#how-it-works)
+3. [Requirements and device setup](#requirements)
+4. [Operating Phil](#operating-phil)
+5. [Writing good tasks](#writing-good-tasks)
+6. [Logging and reports](#logging-and-reports)
+7. [Settings](#settings)
+8. [Safety and privacy](#safety-and-privacy)
+9. [Troubleshooting](#troubleshooting)
+10. [Limitations](#limitations-and-differences-from-the-android-app)
+11. [Under the hood](#under-the-hood)
+12. [Development and tests](#development-and-tests)
+13. [License](#license)
 
 ---
 
@@ -61,9 +70,9 @@ Built by **David Aluu**. Released under the [MIT License](LICENSE).
         diff the UI       compatible API    or plain ADB (fallback)
 ```
 
-1. **Plan.** The model turns your goal into at most 10 atomic steps.
+1. **Plan.** The model turns your goal into at most 20 steps by default (`MAX_PLAN_STEPS` can change the limit).
 2. **Look.** Phil reads the phone's accessibility tree, strips the noise (status bar, keyboard keys, decorative images, empty layouts), and fingerprints it with an MD5 hash.
-3. **Send only what changed.** The first step (or a new app, or a big screen change) sends the full tree. Later steps send just an ADDED / REMOVED / CHANGED diff, which keeps requests small and fast.
+3. **Send the screen.** Phil sends a full tree on the first step, app or major screen changes, and unchanged screens. Otherwise it sends an ADDED / REMOVED / CHANGED diff. Set `ALWAYS_SEND_FULL_TREE=true` to send the full tree every step.
 4. **Decide.** The model returns one JSON action, such as `{"action": "click", "target": "com.whatsapp:id/send"}`.
 5. **Act.** Phil performs it on the phone, waits for the screen to settle, and repeats until the model says it is done, gets stuck, or the step limit is reached.
 
@@ -74,149 +83,31 @@ Built by **David Aluu**. Released under the [MIT License](LICENSE).
 | What | Details |
 |------|---------|
 | Computer | Windows, macOS or Linux |
-| Python | 3.10 or newer (`python --version`) |
-| ADB | Android platform-tools (installed in Step 2) |
+| Python | 3.10 or newer |
+| ADB | Android Platform-Tools |
 | Phone | Android with USB debugging. Android 11+ recommended |
 | Cable or Wi-Fi | USB cable, or Wi-Fi on the same network for wireless debugging |
 | API access | A key for any OpenAI-compatible API (OpenAI, a local server such as Ollama, etc.) |
 
----
+### Device setup
 
-## Step 1 — Prepare your phone
+Enable Developer options by tapping **Build number** seven times in **Settings → About phone**, then turn on **USB debugging** in Developer options. Connect the phone and accept its *Allow USB debugging?* prompt.
 
-1. Open **Settings → About phone** and tap **Build number** seven times to unlock *Developer options*.
-2. Open **Settings → System → Developer options** and turn on **USB debugging**.
-3. **Xiaomi / Redmi / POCO (MIUI, HyperOS) only:** also turn on **USB debugging (Security settings)**. Without it, taps and typing are blocked.
-4. Plug the phone into your computer. When the *Allow USB debugging?* prompt appears, tick **Always allow** and tap **Allow**.
-
-### Optional: wireless debugging (Android 11+)
-
-1. In Developer options, turn on **Wireless debugging** and tap it to open its page.
-2. Tap **Pair device with pairing code**. On your computer run `adb pair <ip>:<pairing-port>` and enter the code.
-3. Run `adb connect <ip>:<port>` using the address shown on the main Wireless debugging page.
-4. Set `DEVICE_SERIAL=<ip>:<port>` in `.env` if more than one device is connected.
-
----
-
-## Step 2 — Install ADB on your computer
+Install ADB if it is not already available:
 
 | System | Command |
 |--------|---------|
-| **Windows** | Download *SDK Platform-Tools* from [developer.android.com/tools/releases/platform-tools](https://developer.android.com/tools/releases/platform-tools), unzip it, and add that folder to your `PATH` (or set `ADB_PATH` in `.env` to the full path of `adb.exe`) |
+| **Windows** | Download [SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools), unzip it, and add the folder to `PATH` (or set `ADB_PATH` to the full path of `adb.exe`) |
 | **macOS** | `brew install android-platform-tools` |
 | **Linux (Debian/Ubuntu)** | `sudo apt update && sudo apt install adb` |
 
-Check that it works and that your phone appears as `device`:
+For wireless debugging on Android 11+, enable **Wireless debugging**, pair using `adb pair <ip>:<pairing-port>`, then connect with `adb connect <ip>:<port>`. Set `DEVICE_SERIAL=<ip>:<port>` in `.env` if multiple devices are connected.
 
 ```bash
 adb devices
 ```
 
-If it shows `unauthorized`, unlock the phone and accept the debugging prompt. If it shows nothing, try another cable or port.
-
----
-
-## Step 3 — Install Phil
-
-### 3.1 Get the code into VS Code
-
-```bash
-git clone https://github.com/davidaluu/Phil.git
-cd Phil
-code .        # opens the folder in VS Code
-```
-
-In VS Code, open the built-in terminal with **Terminal → New Terminal** (or `` Ctrl+` ``). Every command below is run there, from the project folder.
-
-### 3.2 Create a virtual environment (recommended)
-
-A virtual environment keeps Phil's packages separate from the rest of your system.
-
-| System | Create | Activate |
-|--------|--------|----------|
-| **Windows (PowerShell)** | `python -m venv .venv` | `.venv\Scripts\Activate.ps1` |
-| **Windows (cmd)** | `python -m venv .venv` | `.venv\Scripts\activate.bat` |
-| **macOS / Linux** | `python3 -m venv .venv` | `source .venv/bin/activate` |
-
-Your prompt will start with `(.venv)` when it is active. VS Code may offer to use it as the project interpreter; accept.
-
-> **PowerShell blocks the activate script?** Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, then try again.
-
-### 3.3 Install every dependency with one command
-
-This is Python's equivalent of `npm install`:
-
-```bash
-pip install -r requirements.txt
-```
-
-`requirements.txt` lists package **names only, with no version numbers**, so pip fetches the **latest release of each**: `uiautomator2`, `python-dotenv`, `openai`, `rich` and `Pillow`.
-
-To pull newer versions later:
-
-```bash
-pip install --upgrade -r requirements.txt
-```
-
-> **A note on unpinned versions.** Always installing the newest releases means you get the latest fixes, but a future release could change behaviour and break Phil. If that happens, find the version that last worked (`pip list` shows what you have) and pin just that package, for example `openai==1.2.3`, in `requirements.txt`.
-
-### Install with uv
-
-```bash
-uv sync
-uv run python main.py
-```
-
----
-
-## Step 4 — Configure your API key
-
-Your key lives in a private `.env` file that is **never committed to git**.
-
-```bash
-# macOS / Linux
-cp .env.example .env
-# Windows (PowerShell)
-Copy-Item .env.example .env
-```
-
-Open `.env` and replace the placeholder:
-
-```ini
-API_KEY=sk-your-real-key
-API_BASE_URL=https://api.openai.com/v1
-MODEL_NAME=gpt-4o-mini
-```
-
-Because the model is just three settings, switching provider or model is a one-line edit — no code changes. Any OpenAI-compatible endpoint works; for a local server, set `API_BASE_URL` to its address (for example `http://localhost:11434/v1`) and put any non-empty text in `API_KEY`.
-
-You can use a stronger model for decisions than for planning:
-
-```ini
-PLANNER_MODEL_NAME=gpt-4o-mini
-AGENT_MODEL_NAME=gpt-4o
-```
-
-If your provider rejects JSON mode, set `JSON_MODE=false`.
-
----
-
-## Step 5 — Your first run
-
-1. Make sure your phone is unlocked and shows `device` in `adb devices`.
-2. Start Phil:
-
-```bash
-python main.py
-```
-
-On the first run, uiautomator2 installs a small helper app on the phone. That can take a few seconds. Phil then shows a prompt:
-
-```
-Task> open Settings and turn on dark mode
-```
-
-Watch the terminal and the phone. Phil will plan, then act step by step.
+If ADB reports `unauthorized`, unlock the phone and accept the debugging prompt. If no device appears, check the cable, port, or wireless connection.
 
 ---
 
@@ -275,11 +166,12 @@ text**, so keep shortcut files private. A hand-written format example is in
 |--------|---------|
 | `-s`, `--serial SERIAL` | Use a specific phone (overrides `DEVICE_SERIAL`) |
 | `--max-steps N` | Step limit for each task (overrides `MAX_STEPS`) |
-| `-y`, `--yes` | Do **not** ask for confirmation before risky actions |
+| `-y`, `--yes` | Skip confirmations for risky actions and shortcut deletion |
 | `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `--list-devices` | Show connected phones and exit |
 | `--list-shortcuts` | List saved shortcuts and exit |
 | `--run NAME` | Replay a saved shortcut |
+| `--delete NAME` | Delete a saved shortcut |
 | `--version` | Print the version |
 
 ### Exit codes
@@ -344,7 +236,7 @@ Tips:
 
 ---
 
-## Logging and error reporting
+## Logging and reports
 
 Everything Phil does is logged to the terminal. Set the detail level with `LOG_LEVEL` in `.env` or `--log-level` on the command line:
 
@@ -365,18 +257,15 @@ To keep a permanent record, set `LOG_FILE=phil.log`. The file rotates automatica
 
 Transient problems are retried. After four failures in a row Phil stops with `failed` instead of looping forever.
 
-**Secrets:** your API key is automatically replaced with `***` in all logs, and text sent through plain-ADB typing is never logged. See [Safety and privacy](#safety-and-privacy) for what else can appear in logs.
-
----
-
-## Run logs and HTML reports
+API keys of at least eight characters are redacted from Phil's logs. Action summaries can include the first 30 characters of typed text, regardless of device backend; `DEBUG` logs also include a truncated model reply. See [Safety and privacy](#safety-and-privacy) before enabling file logging or sharing logs.
 
 Every task is recorded as one private JSON file in `RECORDS_DIR` (default
 `records/`). Generated reports go in `REPORTS_DIR` (default `reports/`). Both
-folders are git-ignored. Runs older than `RETENTION_DAYS` (default `7`) are
-deleted automatically; set `"keep": true` in a run's JSON to preserve it.
-Password text is never recorded. `HIDE_PRIVATE_TEXT=true` also hides typed text
-and on-screen text in new records.
+folders are git-ignored. Run records are not automatically deleted; `RETENTION_DAYS`
+is currently read from configuration but is not applied. The cleanup helper preserves
+records marked `"keep": true`, but Phil does not currently call it automatically.
+Password-field text is omitted from recorded action data. `HIDE_PRIVATE_TEXT=true`
+also hides typed and on-screen text in new records.
 
 In interactive mode, type `print log` and choose 1–6 for the requested time
 frame. The same choices are available from the command line:
@@ -389,10 +278,10 @@ python main.py --examples-report
 
 The generated HTML report is standalone: it needs no internet connection,
 external fonts or libraries, and can be saved, printed or opened directly.
-Use `HIDE_PRIVATE_TEXT=true` before sharing. Records and reports can contain
-on-screen text, goals and typed text. Delete them by hand with the normal
-file manager or `rm records/*.json reports/*.html`; examples never use or
-delete your real runs.
+Records and reports can contain on-screen text, goals and typed text. Set
+`HIDE_PRIVATE_TEXT=true` before creating records you plan to share, inspect
+records and reports before sharing, and delete private files with your file
+manager when no longer needed. Example reports use separate sample data.
 
 Preview the harmless illustrative report with `python main.py --examples-report`.
 The format and fields are explained in
@@ -400,52 +289,10 @@ The format and fields are explained in
 
 ---
 
-## All settings
+## Settings
 
-Set these in `.env` (see `.env.example`). Real environment variables override `.env`.
-
-| Setting | Default | Meaning |
-|---------|---------|---------|
-| `API_KEY` | *(required)* | Your API key |
-| `API_BASE_URL` | `https://api.openai.com/v1` | Any OpenAI-compatible endpoint |
-| `MODEL_NAME` | `gpt-4o-mini` | Model for everything |
-| `PLANNER_MODEL_NAME` | *(= MODEL_NAME)* | Model used to plan |
-| `AGENT_MODEL_NAME` | *(= MODEL_NAME)* | Model used to pick each action |
-| `JSON_MODE` | `true` | Ask for JSON-only replies |
-| `TEMPERATURE` | *(provider default)* | Only sent if set |
-| `REQUEST_TIMEOUT` | `60` | Seconds to wait for the API |
-| `MAX_RETRIES` | `2` | Automatic API retries |
-| `DEVICE_SERIAL` | *(auto)* | Which phone, if several are connected |
-| `ADB_PATH` | `adb` | Path to the adb executable |
-| `USE_UIAUTOMATOR2` | `true` | Fast reader; `false` forces plain ADB |
-| `IGNORED_PACKAGES` | `com.android.systemui` | Packages hidden from the model; `none` shows all |
-| `MAX_STEPS` | `30` | Step limit per task |
-| `STABILIZE_DELAY` | `1.0` | Seconds to wait after an action (0.7–1.5 works well) |
-| `SHORTCUTS_DIR` | `shortcuts` | Folder where shortcut JSON files are saved |
-| `SHORTCUT_OVERLAP` | `0.75` | Minimum matching screen-key fraction for replay (0–1) |
-| `CONFIRM_RISKY` | `true` | Ask before risky actions |
-| `ALWAYS_SEND_FULL_TREE` | `false` | Send the whole tree every step (more tokens, easier for weaker models) |
-| `OVERLAP_THRESHOLD` | `0.4` | Below this share of matching elements, a screen counts as new |
-| `STUCK_THRESHOLD` | `4` | Repeats with no screen change before giving up |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `LOG_FILE` | *(none)* | Optional log file path |
-| `RECORDS_DIR` | `records` | Private run-record JSON folder |
-| `REPORTS_DIR` | `reports` | Generated HTML report folder |
-| `RUN_SUMMARY` | `failed` | `failed`, `every`, or `never` for AI run summaries |
-| `SUMMARY_MODEL_NAME` | *(= MODEL_NAME)* | Cheaper model for AI summaries |
-| `HIDE_PRIVATE_TEXT` | `false` | Hide typed and on-screen text in new records |
-| `RETENTION_DAYS` | `7` | Automatically delete older unkept run records |
-| `TIME_FORMAT` | `24` | Report clock format: `24` or `12` |
-| `REPORT_OUTPUT_DIR` | *(reports folder)* | Optional report destination override |
-| `VISION_ENABLED` | `false` | Enable optional screenshot input; otherwise screenshots remain off |
-| `VISION_MODEL_NAME` | *(= AGENT_MODEL_NAME, then MODEL_NAME)* | Model used for calls containing an image |
-| `VISION_MAX_SIZE` | `1024` | Maximum screenshot side in pixels (256–2048) |
-| `VISION_JPEG_QUALITY` | `70` | JPEG quality (30–95) |
-| `VISION_MIN_ELEMENTS` | `3` | Request a screenshot when the pruned tree has fewer elements |
-| `VISION_FAILURE_STREAK` | `2` | Request a screenshot after consecutive failed/repeated actions |
-| `VISION_MAX_PER_RUN` | `3` | Hard screenshot cap per task (0–20) |
-| `VISION_VERIFY_DONE` | `false` | Ask once for screenshot-based verification before accepting “done” |
-| `VISION_SAVE_DIR` | *(none)* | Optional directory for prepared screenshots; empty means never save |
+Set options in `.env`; real environment variables take precedence. See the
+[complete settings reference](docs/settings.md).
 
 ## Screenshots (optional)
 
@@ -453,15 +300,10 @@ Phil remains text-first: accessibility-tree actions and UI diffs stay the normal
 When `VISION_ENABLED=true`, it can request a screenshot when the pruned tree has fewer
 than `VISION_MIN_ELEMENTS` elements, after `VISION_FAILURE_STREAK` consecutive failed
 or repeated/no-effect actions, or when the model explicitly returns `take_screenshot`.
-`VISION_VERIFY_DONE=true` optionally asks the model once to verify a “done” response
-after a device action. `VISION_MAX_PER_RUN` caps captures, including blank screens.
-Screenshots are resized and sent only with that one model request; this can add API
-cost and latency, especially when the provider uses a more expensive vision model.
-
-**Privacy warning:** screenshots are sent to your configured API provider and may show
-sensitive content that text masking does not hide. Phil never saves images unless
-`VISION_SAVE_DIR` is explicitly set. Keep vision off on sensitive screens and use a
-provider you trust.
+`VISION_MAX_PER_RUN` caps captures, including blank screens.
+Screenshots are resized and sent with that model request, which can add API cost and
+latency. See [Safety and privacy](#safety-and-privacy) before enabling screenshots.
+`VISION_VERIFY_DONE` is accepted in configuration but currently has no effect.
 
 ---
 
@@ -469,13 +311,13 @@ provider you trust.
 
 Phil taps, types and swipes on a **real phone** using real accounts. Treat it accordingly.
 
-- **Your screen contents leave your computer.** Each step sends the visible UI text (messages, names, contacts, balances — whatever is on screen) to the API provider you configured. Use a provider you trust, or a local model, and do not run Phil while sensitive screens are open.
-- **Passwords are masked.** Text in password fields is replaced with bullets before it is sent. Typing a password *into* a field still sends it to the model as part of the action, so avoid asking Phil to type secrets.
+- **Screen content is sent to your configured model endpoint.** This may include messages, names, contacts, balances, or anything else visible on screen. A remote provider receives that content; with a local endpoint, it is handled by that service. Use a provider you trust, and do not run Phil while sensitive screens are open.
+- **Passwords need extra care.** Text read from password fields is masked before it is sent, and password-field text is omitted from run records. But asking Phil to type a password sends it as an action, and action summaries can show up to its first 30 characters in `INFO` logs. Do not ask Phil to type secrets.
 - **Keep confirmations on** for sending messages, payments, deletions and posting.
 - **Prompt injection is real.** A message or web page could contain text that tries to give Phil new orders. The agent prompt tells the model to treat on-screen text as content, never instructions, but no model is perfect. Watch the terminal.
-- **Logs may contain sensitive text.** At `INFO`, logs include the goal, targets, and the first 30 characters of anything Phil types. At `DEBUG` they also include model replies. Treat `LOG_FILE` accordingly, and never share logs without reading them first.
+- **Logs may contain sensitive text.** At `INFO`, logs include the goal, targets, and the first 30 characters of anything Phil types. At `DEBUG` they also include truncated model replies. Treat `LOG_FILE` accordingly, and never share logs without reading them first.
 - **Run records and reports are private.** They contain on-screen text and goals by default and are ignored by git. Set `HIDE_PRIVATE_TEXT=true` to hide typed text and on-screen text in future records. Check reports before sharing.
-- **Your API key** lives only in `.env`, which is git-ignored. Never paste it into code or screenshots.
+- **Your API key** should live in `.env`, which is git-ignored. Never paste it into code or screenshots.
 - Phil is provided **as is**, with no warranty (see the license). You are responsible for what it does on your device.
 
 ---
@@ -484,8 +326,8 @@ Phil taps, types and swipes on a **real phone** using real accounts. Treat it ac
 
 | Symptom | Likely cause and fix |
 |---------|----------------------|
-| `Configuration error: API_KEY is missing` | You have not created `.env`, or it still has the placeholder. See [Step 4](#step-4--configure-your-api-key). |
-| `ADB executable 'adb' was not found` | ADB is not installed or not on `PATH`. See [Step 2](#step-2--install-adb-on-your-computer), or set `ADB_PATH`. |
+| `Configuration error: API_KEY is missing` | You have not created `.env`, or it still has the placeholder. See [Quick start](#quick-start). |
+| `ADB executable 'adb' was not found` | ADB is not installed or not on `PATH`. See [device setup](#device-setup), or set `ADB_PATH`. |
 | `No phone detected` | Cable or port problem, USB debugging off, or the phone is locked. Run `adb devices`. |
 | Device shows `unauthorized` | Unlock the phone and accept the *Allow USB debugging* prompt. If it never appears: `adb kill-server`, unplug, replug. |
 | `Several phones are connected` | Use `--serial`, `DEVICE_SERIAL`, or run `python main.py --list-devices` to find the serial. |
@@ -502,7 +344,7 @@ Phil taps, types and swipes on a **real phone** using real accounts. Treat it ac
 | Run ends `max_steps` | The task needs more steps. Raise `MAX_STEPS`, or split the task. |
 | Phil cannot see the notification shade | By default system UI is hidden from the model. Set `IGNORED_PACKAGES=none` (this also shows the status bar). |
 | After an update something broke | Versions are unpinned. Run `pip list`, then pin the package that changed. |
-| `pip` says *externally-managed-environment* | Create and activate a virtual environment first ([Step 3.2](#32-create-a-virtual-environment-recommended)). |
+| `pip` says *externally-managed-environment* | Create and activate a virtual environment first (see [Quick start](#quick-start)). |
 
 For anything else, run `python main.py --log-level DEBUG` and read the last lines before the failure.
 
