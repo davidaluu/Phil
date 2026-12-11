@@ -237,6 +237,10 @@ class Device:
         if ok:
             return data
 
+        return self.screenshot_via_adb()
+
+    def screenshot_via_adb(self) -> bytes:
+        """Capture a PNG directly from ADB, without using the optional screen backend."""
         args = ["exec-out", "screencap", "-p"]
         prefix = ["-s", self._serial] if self._serial else []
         logger.debug("adb %s", " ".join([*prefix, *args]))

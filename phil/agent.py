@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
 
-from phil.actions import CONTROL_ACTIONS, Action, ActionError, ActionExecutor
+from phil.actions import CONTROL_ACTIONS, Action, ActionError, ActionExecutor, ExecutionResult
 from phil.adb import Device, DeviceError
 from phil.config import Settings
 from phil.model import ModelError, ModelImageUnsupportedError
@@ -123,6 +123,11 @@ class _RunContext:
     verification_attempts: int = 0
     repeat_vision_checkpoint: int = 0
     error_vision_checkpoint: int = 0
+    should_stop: Callable[[], bool] = field(default=lambda: False)
+    cooperative_stop: bool = False
+    event_hook: Callable[[dict[str, Any]], None] | None = None
+    confirm_callback: Callable[[str], bool] | None = None
+    confirm_action: Callable[[str, Action, bool], bool] | None = None
 
 
 @dataclass
@@ -154,12 +159,13 @@ class Agent:
         self._settings = settings
         self._confirm = confirm
         self._sleep = sleep
+        self._active_context: _RunContext | None = None
         self._tracker = tracker or ScreenTracker(
             ignored_packages=settings.ignored_packages,
             overlap_threshold=settings.overlap_threshold,
             always_send_full=settings.always_send_full_tree,
         )
-        self._executor = ActionExecutor(device, self._tracker, sleep)
+        self._executor = ActionExecutor(device, self._tracker, self._cooperative_sleep)
         self._planner_prompt = build_planner_prompt()
         self._last_run: RunCapture | None = None
         self._run_store = RunStore(settings.records_dir)
@@ -176,12 +182,30 @@ class Agent:
         """The most recent run, including whether it completed successfully."""
         return self._last_run
 
-    def run(self, goal: str) -> RunResult:
+    def run(
+        self,
+        goal: str,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        event_hook: Callable[[dict[str, Any]], None] | None = None,
+        confirm: Callable[[str], bool] | None = None,
+        confirm_action: Callable[[str, Action, bool], bool] | None = None,
+    ) -> RunResult:
         """Plan and execute ``goal``. Never raises for expected failures; see ``RunResult``."""
         goal = goal.strip()
         if not goal:
             raise ValueError("The goal must not be empty.")
 
+        ctx = _RunContext(
+            goal=goal,
+            plan=[],
+            should_stop=should_stop or (lambda: False),
+            cooperative_stop=should_stop is not None,
+            event_hook=event_hook,
+            confirm_callback=confirm if confirm is not None else self._confirm,
+            confirm_action=confirm_action,
+        )
+        self._active_context = ctx
         self._last_run = None
         self._reset_vision()
         self._recorder = RunRecorder(self._run_store, goal, mode="ai")
@@ -196,6 +220,7 @@ class Agent:
             result = RunResult(RunStatus.FAILED, 0, f"Model error while planning: {exc}")
             self._finish_record(ctx=None, result=result)
             self._log_vision_summary()
+            self._emit(ctx, "finished", status=result.status.value, message=result.message, steps=0)
             return result
 
         criteria = getattr(self, "_last_success_criteria", [])
@@ -204,39 +229,101 @@ class Agent:
         for criterion in criteria:
             logger.info("[PLANNER] Success criterion: %s", criterion)
         logger.info("Plan:\n%s", "\n".join(f"  {i}. {step}" for i, step in enumerate(plan, 1)))
-        ctx = _RunContext(goal=goal, plan=plan, success_criteria=criteria)
+        ctx.plan = plan
+        ctx.success_criteria = criteria
+        self._emit(ctx, "plan", steps=list(plan))
         result = self._loop(ctx)
         self._capture_run(ctx, result)
         self._finish_record(ctx=ctx, result=result)
         self._log_vision_summary()
+        self._emit(
+            ctx, "finished", status=result.status.value, message=result.message, steps=result.steps
+        )
         return result
 
-    def run_shortcut(self, shortcut: Shortcut) -> RunResult:
+    def run_shortcut(
+        self,
+        shortcut: Shortcut,
+        *,
+        should_stop: Callable[[], bool] | None = None,
+        event_hook: Callable[[dict[str, Any]], None] | None = None,
+        confirm: Callable[[str], bool] | None = None,
+        confirm_action: Callable[[str, Action, bool], bool] | None = None,
+    ) -> RunResult:
         """Replay a shortcut, falling back to the AI from the first unsafe step."""
+        self._active_context = _RunContext(
+            goal=shortcut.goal,
+            plan=list(shortcut.plan) or [shortcut.goal],
+            should_stop=should_stop or (lambda: False),
+            cooperative_stop=should_stop is not None,
+            event_hook=event_hook,
+            confirm_callback=confirm if confirm is not None else self._confirm,
+            confirm_action=confirm_action,
+        )
+        ctx = self._active_context
         self._reset_vision()
         self._recorder = RunRecorder(self._run_store, shortcut.goal, mode="shortcut")
         self._run_store.ensure()
         plan = list(shortcut.plan) or [shortcut.goal]
-        ctx = _RunContext(
-            goal=shortcut.goal,
-            plan=plan,
-            success_criteria=list(shortcut.success_criteria) or [shortcut.goal],
-        )
+        ctx.plan = plan
+        ctx.success_criteria = list(shortcut.success_criteria) or [shortcut.goal]
+        self._emit(ctx, "plan", steps=list(plan))
+
+        def execute_shortcut_action(action: Action) -> ExecutionResult:
+            node = self._tracker.find(action.target) if action.target else None
+            target = (
+                (node.text or node.desc or node.resource_id or node.short_class)
+                if node is not None
+                else action.target
+            )
+            self._emit(
+                ctx,
+                "action_chosen",
+                name=action.name,
+                target=target,
+                text=action.text,
+                password=bool(node and node.password),
+                package=action.package,
+            )
+            result = self._executor.execute(action)
+            self._emit(
+                ctx,
+                "action_result",
+                name=action.name,
+                target=target,
+                ok=result.ok,
+            )
+            return result
+
         outcome = replay_shortcut(
             shortcut,
             self._tracker,
             self._device.dump_ui,
-            self._executor.execute,
+            execute_shortcut_action if ctx.event_hook is not None else self._executor.execute,
             lambda action: self._authorize_shortcut_action(ctx, action),
-            self._sleep,
+            self._cooperative_sleep,
             overlap_threshold=self._settings.shortcut_overlap,
             stabilize_delay=self._settings.stabilize_delay,
+            should_stop=ctx.should_stop,
         )
         ctx.recorded_steps.extend(outcome.replayed_steps)
         ctx.history.extend(outcome.history)
         ctx.completed_steps = len(outcome.replayed_steps)
 
         if outcome.completed:
+            if ctx.should_stop():
+                result = RunResult(RunStatus.ABORTED, ctx.completed_steps, "Stopped by user.")
+                self._capture_run(ctx, result)
+                self._finish_record(ctx=ctx, result=result, run_type={"kind": "shortcut"})
+                self._log_vision_summary()
+                self._emit(
+                    ctx,
+                    "finished",
+                    status=result.status.value,
+                    message=result.message,
+                    steps=result.steps,
+                )
+                return result
             ctx.plan_index = min(len(ctx.plan) - 1, ctx.completed_steps)
             screen = self._observe(ctx)
             if isinstance(screen, RunResult):
@@ -281,7 +368,41 @@ class Agent:
             },
         )
         self._log_vision_summary()
+        self._emit(
+            ctx, "finished", status=result.status.value, message=result.message, steps=result.steps
+        )
         return result
+
+    def _emit(self, ctx: _RunContext, event: str, **data: Any) -> None:
+        if ctx.event_hook is None:
+            return
+        try:
+            ctx.event_hook({"event": event, **data})
+        except Exception:
+            logger.warning("Agent event hook failed.")
+
+    def _cooperative_sleep(self, seconds: float) -> None:
+        context = self._active_context
+        if context is None or not context.cooperative_stop:
+            self._sleep(seconds)
+            return
+        remaining = max(0.0, seconds)
+        while remaining > 0:
+            if context.should_stop():
+                return
+            interval = min(0.1, remaining)
+            self._sleep(interval)
+            remaining -= interval
+
+    def _ask_confirmation(
+        self, ctx: _RunContext, message: str, action: Action | None = None
+    ) -> bool:
+        if action is not None and ctx.confirm_action is not None:
+            node = self._tracker.find(action.target) if action.target else None
+            return ctx.confirm_action(message, action, bool(node and node.password))
+        if ctx.confirm_callback is None:
+            return False
+        return ctx.confirm_callback(message)
 
     def _reset_vision(self, *, check_pillow: bool = True) -> None:
         """Start fresh optional-vision state for a run or shortcut handover."""
@@ -569,13 +690,13 @@ class Agent:
         try:
             if hasattr(self._model, "complete"):
                 text = self._model.complete(
-                    "Summarize the run factually in at most 3 sentences.",
+                    "Summarize the run factually in at most 3 sentences. Respond with a JSON object.",
                     prompt,
                     model=model,
                 )
             else:
                 payload = self._model.complete_json(
-                    "Summarize the run factually in at most 3 sentences.",
+                    "Summarize the run factually in at most 3 sentences. Respond with a JSON object.",
                     prompt,
                     model=model,
                 )
@@ -630,16 +751,19 @@ class Agent:
         return {"sentence": sentence, "last_action": last_action}
 
     def _authorize_shortcut_action(self, ctx: _RunContext, action: Action) -> bool:
+        if ctx.should_stop():
+            return False
         if action.name == "type":
             node = self._tracker.find(action.target)
             if node is not None and node.password:
                 ctx.password_type_targeted = True
         reason = self._risk_reason(ctx, action)
         if reason is None:
-            return True
-        assert self._confirm is not None
-        if self._confirm(f"{reason}\n  Phil wants to run: {action.summary_line()}"):
-            return True
+            return not ctx.should_stop()
+        if self._ask_confirmation(
+            ctx, f"{reason}\n  Phil wants to run: {action.summary_line()}", action
+        ):
+            return not ctx.should_stop()
         logger.warning("Action declined by the user.")
         return False
 
@@ -757,6 +881,8 @@ class Agent:
         self, ctx: _RunContext, screen: ScreenState, step: int
     ) -> RunResult | None:
         """Independently verify the immutable original goal against fresh UI evidence."""
+        if ctx.should_stop():
+            return RunResult(RunStatus.ABORTED, step, "Stopped by user.")
         logger.info("[VERIFIER] Checking the original user goal.")
         ctx.verification_attempts += 1
         if ctx.verification_attempts > self._settings.max_verification_attempts:
@@ -851,6 +977,8 @@ class Agent:
     def _loop(self, ctx: _RunContext) -> RunResult:
         max_steps = self._settings.max_steps
         for step in range(ctx.completed_steps + 1, max_steps + 1):
+            if ctx.should_stop():
+                return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
             logger.info(
                 "Step %d/%d | plan step %d/%d: %s",
                 step,
@@ -858,6 +986,13 @@ class Agent:
                 ctx.plan_index + 1,
                 len(ctx.plan),
                 ctx.plan[ctx.plan_index],
+            )
+            self._emit(
+                ctx,
+                "step_started",
+                step=step,
+                total=max_steps,
+                plan_step=ctx.plan[ctx.plan_index],
             )
 
             screen = self._observe(ctx)
@@ -872,8 +1007,24 @@ class Agent:
             action = self._decide(ctx, screen, step)
             if isinstance(action, RunResult):
                 return RunResult(action.status, step, action.message)
+            if ctx.should_stop():
+                return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
             if action is None:
                 continue
+            if ctx.event_hook is not None:
+                node = self._tracker.find(action.target) if action.target else None
+                display_target = None
+                if node is not None:
+                    display_target = node.text or node.desc or node.resource_id or node.short_class
+                self._emit(
+                    ctx,
+                    "action_chosen",
+                    name=action.name,
+                    target=display_target or action.target,
+                    text=action.text,
+                    password=bool(node and node.password),
+                    package=action.package,
+                )
             logger.info(
                 "Action: %s%s",
                 action.summary_line(),
@@ -907,7 +1058,7 @@ class Agent:
             failure = self._fail_or_retry(ctx, "Could not read the screen", exc)
             if failure is not None:
                 return failure
-            self._sleep(_OBSERVE_RETRY_SECONDS)
+            self._cooperative_sleep(_OBSERVE_RETRY_SECONDS)
             return None
 
     def _decide(
@@ -1010,6 +1161,8 @@ class Agent:
         self, ctx: _RunContext, action: Action, screen: ScreenState, step: int
     ) -> RunResult | None:
         """Carry out one decided action. Returns a RunResult when the run should stop."""
+        if ctx.should_stop():
+            return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
         step_started = time.perf_counter()
         if action.name == "take_screenshot":
             note = (
@@ -1109,8 +1262,9 @@ class Agent:
         risky_confirmed = False
         reason = self._risk_reason(ctx, action)
         if reason is not None:
-            assert self._confirm is not None  # guaranteed by __init__ when confirm_risky is set
-            if not self._confirm(f"{reason}\n  Phil wants to run: {action.summary_line()}"):
+            if not self._ask_confirmation(
+                ctx, f"{reason}\n  Phil wants to run: {action.summary_line()}", action
+            ):
                 logger.warning("Action declined by the user.")
                 self._capture_action_step(
                     ctx,
@@ -1124,14 +1278,35 @@ class Agent:
                     step_started,
                 )
                 return RunResult(RunStatus.ABORTED, step, "You declined a risky action.")
+            if ctx.should_stop():
+                return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
             risky_confirmed = True
 
+        if ctx.should_stop():
+            return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
         if action.name == "type":
             node = self._tracker.find(action.target)
             if node is not None and node.password:
                 ctx.password_type_targeted = True
         captured_step = record_step(action, self._tracker)
         result = self._executor.execute(action, screenshot=ctx.last_screenshot)
+        if ctx.event_hook is not None:
+            result_node = self._tracker.find(action.target) if action.target else None
+            result_target = (
+                result_node.text
+                or result_node.desc
+                or result_node.resource_id
+                or result_node.short_class
+                if result_node is not None
+                else action.target
+            )
+            self._emit(
+                ctx,
+                "action_result",
+                name=action.name,
+                target=result_target,
+                ok=result.ok,
+            )
         ctx.device_action_count += 1
         level = logging.INFO if result.ok else logging.WARNING
         logger.log(level, "Result: %s", result.detail)
@@ -1201,14 +1376,16 @@ class Agent:
                 return RunResult(failure.status, step, failure.message)
 
         if action.name != "click":
-            self._sleep(self._settings.stabilize_delay * _DELAY_MULTIPLIERS.get(action.name, 1.0))
+            self._cooperative_sleep(
+                self._settings.stabilize_delay * _DELAY_MULTIPLIERS.get(action.name, 1.0)
+            )
         return None
 
     def _observe_after_click(
         self, ctx: _RunContext, action: Action
     ) -> ScreenState | None:
         """Wait for the click to settle and read the resulting UI once."""
-        self._sleep(
+        self._cooperative_sleep(
             self._settings.stabilize_delay
             * _DELAY_MULTIPLIERS.get(action.name, 1.0)
         )
@@ -1220,6 +1397,8 @@ class Agent:
 
     def _advance_plan(self, ctx: _RunContext, step: int) -> RunResult | None:
         """Address the current plan step; verify when it was the final step."""
+        if ctx.should_stop():
+            return RunResult(RunStatus.ABORTED, step, "Stopped by user.")
         ctx.plan_index += 1
         if ctx.plan_index >= len(ctx.plan):
             logger.info("[EXECUTOR] Remaining plan completed.")
@@ -1244,10 +1423,11 @@ class Agent:
     def _handle_confirm(self, ctx: _RunContext, action: Action, step: int) -> RunResult | None:
         summary = action.summary or "Phil needs your confirmation before continuing."
         if self._settings.confirm_risky:
-            assert self._confirm is not None  # guaranteed by __init__
-            if not self._confirm(f"Phil asks: {summary}"):
+            if not self._ask_confirmation(ctx, f"Phil asks: {summary}"):
                 logger.warning("Confirmation declined by the user.")
                 return RunResult(RunStatus.ABORTED, step, "You declined to continue.")
+            if ctx.should_stop():
+                return RunResult(RunStatus.ABORTED, step, "Stopped by user.")
         ctx.user_approved = True
         ctx.just_confirmed = True
         ctx.history.append(f"{len(ctx.history) + 1}. confirm -> user approved")

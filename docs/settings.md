@@ -49,3 +49,15 @@ match the settings loader in `phil/config.py`.
 | `VISION_MAX_PER_RUN` | `3` | Screenshot-attempt limit per task (0–20) |
 | `VISION_VERIFY_DONE` | `false` | Currently parsed but unused; changing it does not affect completion verification |
 | `VISION_SAVE_DIR` | *(none)* | Save prepared screenshots here when set; otherwise they are not saved |
+| `TELEGRAM_BOT_TOKEN` | *(required with `--telegram`)* | Secret token from @BotFather; validated but never printed |
+| `TELEGRAM_PROGRESS` | `steps` | Telegram progress detail: `steps`, `summary` or `off` |
+| `TELEGRAM_CONFIRM_TIMEOUT` | `120` | Seconds to wait for Telegram confirmation before denying (1–3600) |
+| `TELEGRAM_MAX_TASK_CHARS` | `1000` | Maximum task length accepted from Telegram (1–4096) |
+| `TELEGRAM_MAX_PAIRED` | `1` | Maximum paired Telegram accounts (1–100) |
+| `TELEGRAM_PAIR_TTL` | `600` | Pairing-code lifetime in seconds (1–86400) |
+| `TELEGRAM_PAIR_MAX_ATTEMPTS` | `5` | Wrong pairing-code attempts allowed before invalidation (1–100) |
+| `TELEGRAM_PAIR_EXPIRY_DAYS` | `30` | Remove pairings after this many inactive days; `0` disables expiry |
+| `TELEGRAM_STATE_FILE` | `.phil/telegram.json` | Private pairing state file; parent folder and file are restricted to owner access |
+| `TELEGRAM_NOTIFY_ON_START` | `true` | Send “Phil is online” to paired private chats at startup |
+| `TELEGRAM_ALLOW_SCREENSHOT` | `false` | Allow paired users to request a phone screenshot with `/screenshot` |
+| `TELEGRAM_ALLOW_UNCONFIRMED` | `false` | Permit `CONFIRM_RISKY=false` while Telegram is enabled |

@@ -40,12 +40,13 @@ On Xiaomi, Redmi, and POCO phones, also enable **USB debugging (Security setting
 5. [Writing good tasks](#writing-good-tasks)
 6. [Logging and reports](#logging-and-reports)
 7. [Settings](#settings)
-8. [Safety and privacy](#safety-and-privacy)
-9. [Troubleshooting](#troubleshooting)
-10. [Limitations](#limitations-and-differences-from-the-android-app)
-11. [Under the hood](#under-the-hood)
-12. [Development and tests](#development-and-tests)
-13. [License](#license)
+8. [Telegram](#telegram)
+9. [Safety and privacy](#safety-and-privacy)
+10. [Troubleshooting](#troubleshooting)
+11. [Limitations](#limitations-and-differences-from-the-android-app)
+12. [Under the hood](#under-the-hood)
+13. [Development and tests](#development-and-tests)
+14. [License](#license)
 
 ---
 
@@ -293,6 +294,141 @@ The format and fields are explained in
 
 Set options in `.env`; real environment variables take precedence. See the
 [complete settings reference](docs/settings.md).
+
+## Telegram
+
+Telegram is an optional remote front-end for the Python/ADB version of Phil. It
+uses Telegram long polling (no webhook, server, URL or open port) in a background
+thread while the usual interactive terminal remains available.
+
+### Create a bot
+
+1. In Telegram, open **@BotFather**, send `/newbot`, choose a display name and
+   then a unique username ending in `bot`.
+2. Copy the token BotFather returns. Treat it like a password; do not share it.
+3. In BotFather, open the bot's settings and turn **Allow Groups** off. Phil
+   ignores group and channel updates regardless, but disabling group access is
+   an additional safeguard.
+4. Put the token and desired options in `.env`:
+
+   ```dotenv
+   TELEGRAM_BOT_TOKEN=123456789:replace-with-your-real-token
+   TELEGRAM_PROGRESS=steps
+   TELEGRAM_CONFIRM_TIMEOUT=120
+   TELEGRAM_MAX_TASK_CHARS=1000
+   TELEGRAM_MAX_PAIRED=1
+   TELEGRAM_PAIR_TTL=600
+   TELEGRAM_PAIR_MAX_ATTEMPTS=5
+   TELEGRAM_PAIR_EXPIRY_DAYS=30
+   TELEGRAM_STATE_FILE=.phil/telegram.json
+   TELEGRAM_NOTIFY_ON_START=true
+   TELEGRAM_ALLOW_SCREENSHOT=false
+   TELEGRAM_ALLOW_UNCONFIRMED=false
+   ```
+
+   These settings are optional except for the token when Telegram is started.
+   The token is validated, redacted from Phil's logs, and never printed.
+
+### Start and pair
+
+Start the bot and terminal together:
+
+```bash
+uv run python main.py --telegram
+# or, in an activated environment:
+python main.py --telegram
+```
+
+Phil connects to the phone first. If no phone is available, startup exits with
+code `3`. Once the bot connects, Phil prints its username and phone status and
+shows a one-time pairing code **in the terminal only**. In Telegram, find that
+bot and send the code as plain text or `/pair <code>`. The code expires after
+10 minutes by default, works once, and the message containing it is deleted
+after successful pairing when Telegram permits. Do not copy the code into
+logs, screenshots or a shared chat.
+
+Only paired users in private chats can control Phil. Pairings are kept in the
+ignored `.phil/telegram.json` file with owner-only permissions. By default, an
+account is removed after 30 days without activity. You can change the limits
+in the settings below; use `TELEGRAM_PAIR_EXPIRY_DAYS=0` to disable inactivity
+expiry. If nobody is paired at startup, Phil prints a code automatically. If
+accounts are already paired, use the terminal `pair` command to add another
+one, subject to `TELEGRAM_MAX_PAIRED`.
+
+### Telegram commands
+
+| Command | What it does |
+|---------|--------------|
+| Plain text | Start a task on the phone |
+| `/start`, `/help` | Show the command list |
+| `/status` | Show phone, screen backend, current task and paired-device count |
+| `/devices` | List paired Telegram accounts and identify this device |
+| `/stop` | Cooperatively stop the current task and deny its pending confirmation |
+| `/list` | List saved shortcuts |
+| `/run <number\|name>` | Replay a saved shortcut |
+| `/save <name>` | Save the last completed run |
+| `/delete <number\|name>` | Ask before deleting a shortcut |
+| `/revoke <number\|all>` | Ask before revoking one or all paired devices |
+| `/unpair` | Ask before revoking this Telegram account |
+| `/screenshot` | Send a phone screenshot only when explicitly enabled |
+
+Risky actions require **Allow** or **Deny** buttons by default. If no answer
+arrives within `TELEGRAM_CONFIRM_TIMEOUT`, Phil denies the action. Only one task
+can run at a time across Telegram and the terminal. The bot edits one short
+status message as the task progresses; `TELEGRAM_PROGRESS=summary` shows only
+the plan and final result, while `off` disables progress edits. The result is
+also sent as a separate message.
+
+### Terminal pairing and control
+
+While `--telegram` is running, these commands work at the `Task>` prompt:
+
+| Terminal command | What it does |
+|------------------|--------------|
+| `telegram status` | Show bot, phone, current task and paired-device status |
+| `pair` | Generate a new terminal-only, one-use pairing code |
+| `paired` | List paired accounts and their last activity |
+| `revoke <number\|all>` | Confirm and revoke paired access |
+| `stop` | Stop a Telegram-started task |
+
+Typing a new task while another is running is refused. The command-line
+management options work without a bot or connected phone:
+
+```bash
+python main.py --telegram-paired
+python main.py --telegram-revoke 1
+python main.py --telegram-revoke all --yes
+```
+
+The normal terminal task confirmations remain in the terminal. With
+`--telegram`, `CONFIRM_RISKY=false` is overridden to keep confirmations on
+unless `TELEGRAM_ALLOW_UNCONFIRMED=true` is explicitly set.
+
+### Security and privacy
+
+- The bot token is a password. If it leaks, revoke it in BotFather with
+  `/revoke` and update `.env`.
+- Pairing codes are single-use, expire, and are shown only in the terminal.
+  Revoke an account promptly if a device is lost or access should end.
+- Keep the computer on, connected to the internet, and connected to the phone.
+- Telegram messages travel through Telegram's servers and are **not
+  end-to-end encrypted**. Do not send private details or credentials as tasks.
+- Keep confirmations enabled, especially for messages, payments and deletions.
+- Screenshots can show private content. `/screenshot` is disabled unless
+  `TELEGRAM_ALLOW_SCREENSHOT=true`.
+- Pairing state contains Telegram account identifiers, but never stores the
+  bot token, pairing code, messages or task text. Run logs and records have
+  their existing privacy behavior.
+
+### Telegram troubleshooting
+
+| Symptom | Likely cause and fix |
+|---------|----------------------|
+| Bot is silent | No active pairing code is available, or this Telegram account is not paired. Type `pair` in the terminal or check `paired`. |
+| Invalid token / bot cannot connect | Check `TELEGRAM_BOT_TOKEN` in `.env`; make sure the token is current and the computer has internet access. |
+| `409 Conflict` | Another Phil process is polling this bot. Stop the other copy; only one copy can poll at a time. |
+| Pairing code expired or locked out | Type `pair` in the terminal to invalidate the old code and print a fresh one. |
+| Phone not connected | Connect and unlock the phone, accept its USB-debugging prompt, and check `adb devices`. |
 
 ## Screenshots (optional)
 

@@ -12,6 +12,7 @@ Usage::
     python main.py --list-shortcuts      # show saved shortcuts
     python main.py --run "dark mode"     # replay a saved shortcut
     python main.py --delete "dark mode"  # delete a saved shortcut
+    python main.py --telegram            # add Telegram while keeping the terminal
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import dataclasses
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from rich.console import Console
 
@@ -31,9 +32,9 @@ from phil.agent import Agent, RunResult, RunStatus
 from phil.config import ConfigError, Settings, load_settings
 from phil.log import setup_logging
 from phil.model import ModelClient
-from phil.shortcuts import Shortcut, ShortcutError, ShortcutStore
-from phil.runs import RunStore
 from phil.report import FRAME_NAMES, select_frame, write_report
+from phil.runs import RunStore
+from phil.shortcuts import Shortcut, ShortcutError, ShortcutStore
 
 EXIT_OK = 0
 EXIT_TASK_FAILED = 1
@@ -106,6 +107,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-output", metavar="DIR", help="Folder for generated HTML reports.")
     parser.add_argument("--no-open", action="store_true", help="Do not open the report in a browser.")
     parser.add_argument("--no-banner", action="store_true", help="Skip the startup banner.")
+    telegram_commands = parser.add_mutually_exclusive_group()
+    telegram_commands.add_argument(
+        "--telegram", action="store_true",
+        help="Start Telegram long polling alongside the interactive terminal.",
+    )
+    telegram_commands.add_argument(
+        "--telegram-paired", action="store_true",
+        help="List paired Telegram devices and exit (does not need a phone or bot token).",
+    )
+    telegram_commands.add_argument(
+        "--telegram-revoke", metavar="NUMBER|all",
+        help="Revoke a paired Telegram device and exit (does not need a phone or bot token).",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -190,7 +204,11 @@ def _show_devices(settings: Settings) -> int:
 
 
 def _run_task(
-    agent: Agent, task: str, *, shortcut: Shortcut | None = None
+    agent: Agent,
+    task: str,
+    *,
+    shortcut: Shortcut | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> RunResult:
     """Run one task, turning Ctrl+C and unexpected errors into a result instead of a crash."""
     started = time.perf_counter()
@@ -198,7 +216,10 @@ def _run_task(
     success = False
     try:
         try:
-            result = agent.run_shortcut(shortcut) if shortcut else agent.run(task)
+            if shortcut:
+                result = agent.run_shortcut(shortcut, should_stop=should_stop)
+            else:
+                result = agent.run(task, should_stop=should_stop)
         except KeyboardInterrupt:
             logger.warning("Interrupted by user.")
             result = RunResult(RunStatus.ABORTED, 0, "Interrupted by user.")
@@ -313,24 +334,151 @@ def _generate_report(settings: Settings, choice: int, *, examples: bool = False,
     return EXIT_OK
 
 
-def _interactive(agent: Agent, store: ShortcutStore) -> int:
-    print(
+def _manage_telegram_pairings(
+    settings: Settings, reference: str | None = None, *, yes: bool = False
+) -> int:
+    from phil.telegram_bot import PairingStore, TelegramStateError
+
+    try:
+        store = PairingStore(settings.telegram_state_file, settings.telegram_pair_expiry_days)
+        pairings = store.list()
+    except TelegramStateError as exc:
+        print(f"Telegram state error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if reference is None:
+        if not pairings:
+            print("No paired Telegram devices.")
+            return EXIT_OK
+        print("Paired Telegram devices:")
+        for number, pairing in enumerate(pairings, 1):
+            paired_at = pairing.paired_at[:10]
+            print(
+                f"{number}. {pairing.display_name} (@{pairing.username or 'unknown'}) — "
+                f"paired {paired_at}, last active {pairing.last_seen[:10]}"
+            )
+        return EXIT_OK
+
+    if reference.lower() == "all":
+        selected = pairings
+    else:
+        try:
+            number = int(reference)
+        except ValueError:
+            print("Usage: --telegram-revoke <number|all>")
+            return EXIT_CONFIG
+        if number < 1 or number > len(pairings):
+            print("No paired device with that number.")
+            return EXIT_OK
+        selected = [pairings[number - 1]]
+    if not selected:
+        print("No paired Telegram devices.")
+        return EXIT_OK
+    if not yes:
+        names = ", ".join(pairing.display_name for pairing in selected)
+        try:
+            answer = input(f"Revoke access for {names}? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return EXIT_INTERRUPTED
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("Revocation cancelled.")
+            return EXIT_OK
+    try:
+        revoked = store.revoke_all() if reference.lower() == "all" else [
+            store.revoke_number(int(reference))
+        ]
+    except TelegramStateError as exc:
+        print(f"Telegram state error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    for pairing in revoked:
+        if pairing is not None:
+            logger.info("Revoked Telegram pairing for user %d.", pairing.user_id)
+            print(f"Revoked {pairing.display_name}.")
+    return EXIT_OK
+
+
+def _interactive(
+    agent: Agent,
+    store: ShortcutStore,
+    telegram_runtime: object | None = None,
+    *,
+    skip_revoke_confirmation: bool = False,
+) -> int:
+    runtime = telegram_runtime
+    interrupted_while_stopping = False
+
+    def run_task(task: str, shortcut: Shortcut | None = None) -> None:
+        if runtime is None:
+            _run_task(agent, task, shortcut=shortcut)
+            return
+        run, busy = runtime.coordinator.claim("terminal", task, None)
+        if run is None:
+            print(busy)
+            return
+        try:
+            _run_task(agent, task, shortcut=shortcut, should_stop=run.stop.is_set)
+        finally:
+            runtime.coordinator.release(run)
+
+    help_text = (
         "Type a task and press Enter. Use 'save <name>', 'list', 'run <name|number>', "
         "or 'delete <name|number>'. "
-        "Type 'exit' to quit. Ctrl+C stops a running task.\n"
     )
+    if runtime is not None:
+        help_text += (
+            "Telegram commands: 'telegram status', 'pair', 'paired', "
+            "'revoke <number|all>'. "
+        )
+    print(help_text + "Type 'exit' to quit. Ctrl+C stops a running task.\n")
     while True:
         try:
             task = input("Task> ").strip()
         except (EOFError, KeyboardInterrupt):
+            if runtime is not None and runtime.coordinator.current is not None:
+                if interrupted_while_stopping:
+                    return EXIT_OK
+                runtime.stop_task()
+                interrupted_while_stopping = True
+                print("Stopping the current Telegram task. Press Ctrl+C again to exit.")
+                continue
+            if interrupted_while_stopping:
+                return EXIT_OK
             print()
             return EXIT_OK
+        if task:
+            interrupted_while_stopping = False
         if not task:
             continue
         if task.lower() in _EXIT_WORDS:
             return EXIT_OK
         command, _, argument = task.partition(" ")
         argument = argument.strip()
+        if runtime is not None:
+            if task.lower() == "telegram status":
+                runtime.print_status()
+                continue
+            if command.lower() == "pair" and not argument:
+                runtime.create_pairing_code()
+                continue
+            if command.lower() == "paired" and not argument:
+                runtime.print_pairings()
+                continue
+            if command.lower() == "revoke":
+                if argument:
+                    runtime.revoke_terminal(
+                        argument, skip_confirmation=skip_revoke_confirmation
+                    )
+                else:
+                    print("Usage: revoke <number|all>")
+                continue
+            if (
+                command.lower() == "stop"
+                and runtime.coordinator.current is not None
+                and runtime.coordinator.current.source == "telegram"
+            ):
+                runtime.stop_task()
+                print("Stopping the current Telegram task.")
+                continue
         if command.lower() == "list" and not argument:
             _show_shortcuts(store)
             continue
@@ -349,7 +497,7 @@ def _interactive(agent: Agent, store: ShortcutStore) -> int:
             except ShortcutError as exc:
                 print(f"Shortcut error: {exc}")
                 continue
-            _run_task(agent, shortcut.goal, shortcut=shortcut)
+            run_task(shortcut.goal, shortcut=shortcut)
             continue
         if command.lower() == "delete":
             if argument:
@@ -371,13 +519,28 @@ def _interactive(agent: Agent, store: ShortcutStore) -> int:
             else:
                 print("Choose a number from 1 to 6.")
             continue
-        _run_task(agent, task)
+        run_task(task)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Program entry point. Returns a process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.telegram and (
+        args.task
+        or args.run_shortcut
+        or args.delete_shortcut
+        or args.list_devices
+        or args.list_shortcuts
+        or args.print_log
+        or args.examples_report
+    ):
+        parser.error("--telegram starts interactive mode; do not combine it with a one-shot command.")
+    if (args.telegram_paired or args.telegram_revoke) and (
+        args.task or args.list_devices or args.list_shortcuts or args.run_shortcut
+        or args.delete_shortcut or args.print_log or args.examples_report
+    ):
+        parser.error("Telegram pairing management cannot be combined with another command.")
     if (args.run_shortcut or args.delete_shortcut) and args.task:
         parser.error("Use either a task or a shortcut command, not both.")
 
@@ -390,14 +553,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or args.delete_shortcut
                 or args.print_log
                 or args.examples_report
-            )
+                or args.telegram_paired
+                or args.telegram_revoke
+            ),
+            require_telegram=args.telegram,
+            include_telegram_settings=(
+                args.telegram or args.telegram_paired or args.telegram_revoke
+            ),
         )
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     settings = _apply_overrides(settings, args)
-    setup_logging(settings.log_level, settings.log_file, secrets=[settings.api_key])
+    forced_telegram_confirmations = (
+        args.telegram
+        and not settings.confirm_risky
+        and not settings.telegram_allow_unconfirmed
+    )
+    if forced_telegram_confirmations:
+        settings = dataclasses.replace(settings, confirm_risky=True)
+    setup_logging(
+        settings.log_level,
+        settings.log_file,
+        secrets=[settings.api_key, settings.telegram_bot_token or ""],
+    )
+    if forced_telegram_confirmations:
+        logger.warning(
+            "CONFIRM_RISKY=false is ignored for Telegram; confirmations remain enabled."
+        )
 
+    if args.telegram_paired:
+        return _manage_telegram_pairings(settings)
+    if args.telegram_revoke:
+        return _manage_telegram_pairings(settings, args.telegram_revoke, yes=args.yes)
     if args.list_devices:
         return _show_devices(settings)
     store = ShortcutStore(settings.shortcuts_dir)
@@ -437,6 +625,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings,
         confirm=_ask_confirmation if settings.confirm_risky else None,
     )
+
+    if args.telegram:
+        from phil.telegram_bot import TelegramRuntime
+
+        telegram_runtime = TelegramRuntime(settings, device, agent, store)
+        telegram_runtime.start()
+        try:
+            return _interactive(
+                agent, store, telegram_runtime, skip_revoke_confirmation=args.yes
+            )
+        finally:
+            telegram_runtime.stop()
 
     if args.task:
         result = _run_task(agent, " ".join(args.task))

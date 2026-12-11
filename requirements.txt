@@ -4,3 +4,4 @@ python-dotenv
 openai
 rich
 Pillow
+python-telegram-bot

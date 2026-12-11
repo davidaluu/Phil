@@ -272,6 +272,7 @@ def replay_shortcut(
     *,
     overlap_threshold: float,
     stabilize_delay: float,
+    should_stop: Callable[[], bool] | None = None,
 ) -> ReplayOutcome:
     """Replay matching shortcut steps and stop at the first step needing AI fallback."""
     started = time.perf_counter()
@@ -285,6 +286,7 @@ def replay_shortcut(
         sleep,
         overlap_threshold=overlap_threshold,
         stabilize_delay=stabilize_delay,
+        should_stop=should_stop or (lambda: False),
     )
     logger.info(
         "Shortcut replay finished in %.2f seconds (%d steps replayed)",
@@ -304,11 +306,14 @@ def _replay_steps(
     *,
     overlap_threshold: float,
     stabilize_delay: float,
+    should_stop: Callable[[], bool],
 ) -> ReplayOutcome:
     tracker.reset()
     replayed: list[dict[str, Any]] = []
     history: list[str] = []
     for index, step in enumerate(shortcut.steps):
+        if should_stop():
+            return ReplayOutcome(False, True, replayed, history, "Stopped by user.")
         try:
             tracker.update(read_screen())
         except (DeviceError, ScreenError) as exc:

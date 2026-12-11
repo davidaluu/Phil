@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
@@ -20,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 _PLACEHOLDER_KEYS = frozenset({"", "your-key-here", "your-api-key-here", "changeme"})
 _DEFAULT_IGNORED_PACKAGES = ("com.android.systemui",)
+_TELEGRAM_TOKEN_RE = re.compile(r"^[0-9]+:[A-Za-z0-9_-]{35}$")
 
 Number = TypeVar("Number", int, float)
 
@@ -75,6 +77,18 @@ class Settings:
     vision_max_per_run: int = 3
     vision_verify_done: bool = False
     vision_save_dir: str | None = None
+    telegram_bot_token: str | None = field(default=None, repr=False)
+    telegram_progress: str = "steps"
+    telegram_confirm_timeout: float = 120.0
+    telegram_max_task_chars: int = 1000
+    telegram_max_paired: int = 1
+    telegram_pair_ttl: int = 600
+    telegram_pair_max_attempts: int = 5
+    telegram_pair_expiry_days: int = 30
+    telegram_state_file: str = ".phil/telegram.json"
+    telegram_notify_on_start: bool = True
+    telegram_allow_screenshot: bool = False
+    telegram_allow_unconfirmed: bool = False
 
     @property
     def planner_model(self) -> str:
@@ -146,7 +160,12 @@ def _read_packages(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
-def load_settings(*, require_api_key: bool = True) -> Settings:
+def load_settings(
+    *,
+    require_api_key: bool = True,
+    require_telegram: bool = False,
+    include_telegram_settings: bool = False,
+) -> Settings:
     """Load settings from ``.env`` (project root, then current directory) and the environment.
 
     Real environment variables win over ``.env`` values.
@@ -163,6 +182,13 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
             "API_KEY is missing. Copy .env.example to .env and put your real key in it."
         )
 
+    telegram_token = _read("TELEGRAM_BOT_TOKEN")
+    if require_telegram:
+        if telegram_token is None:
+            raise ConfigError("TELEGRAM_BOT_TOKEN is required when --telegram is used.")
+        if not _TELEGRAM_TOKEN_RE.fullmatch(telegram_token):
+            raise ConfigError("TELEGRAM_BOT_TOKEN has an invalid format.")
+
     log_level = (_read("LOG_LEVEL") or "INFO").upper()
     if log_level not in _VALID_LOG_LEVELS:
         raise ConfigError(f"LOG_LEVEL must be one of {', '.join(_VALID_LOG_LEVELS)}.")
@@ -178,6 +204,16 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
     time_format = (_read("TIME_FORMAT") or "24").lower()
     if time_format not in {"24", "12"}:
         raise ConfigError("TIME_FORMAT must be 24 or 12.")
+    read_telegram_settings = require_telegram or include_telegram_settings
+    telegram_progress = "steps"
+    telegram_state_file = ".phil/telegram.json"
+    if read_telegram_settings:
+        telegram_progress = (_read("TELEGRAM_PROGRESS") or "steps").lower()
+        if telegram_progress not in {"steps", "summary", "off"}:
+            raise ConfigError("TELEGRAM_PROGRESS must be steps, summary, or off.")
+        telegram_state_file = _read("TELEGRAM_STATE_FILE") or ".phil/telegram.json"
+        if not telegram_state_file.strip():
+            raise ConfigError("TELEGRAM_STATE_FILE must not be empty.")
 
     return Settings(
         api_key=api_key,
@@ -237,4 +273,42 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
         ),
         vision_verify_done=_read_bool("VISION_VERIFY_DONE", False),
         vision_save_dir=_read("VISION_SAVE_DIR"),
+        telegram_bot_token=telegram_token,
+        telegram_progress=telegram_progress,
+        telegram_confirm_timeout=(
+            _read_number(
+                "TELEGRAM_CONFIRM_TIMEOUT", 120.0, float, minimum=1.0, maximum=3600.0
+            )
+            if read_telegram_settings else 120.0
+        ),
+        telegram_max_task_chars=(
+            _read_number("TELEGRAM_MAX_TASK_CHARS", 1000, int, minimum=1, maximum=4096)
+            if read_telegram_settings else 1000
+        ),
+        telegram_max_paired=(
+            _read_number("TELEGRAM_MAX_PAIRED", 1, int, minimum=1, maximum=100)
+            if read_telegram_settings else 1
+        ),
+        telegram_pair_ttl=(
+            _read_number("TELEGRAM_PAIR_TTL", 600, int, minimum=1, maximum=86400)
+            if read_telegram_settings else 600
+        ),
+        telegram_pair_max_attempts=(
+            _read_number("TELEGRAM_PAIR_MAX_ATTEMPTS", 5, int, minimum=1, maximum=100)
+            if read_telegram_settings else 5
+        ),
+        telegram_pair_expiry_days=(
+            _read_number("TELEGRAM_PAIR_EXPIRY_DAYS", 30, int, minimum=0, maximum=36500)
+            if read_telegram_settings else 30
+        ),
+        telegram_state_file=telegram_state_file,
+        telegram_notify_on_start=(
+            _read_bool("TELEGRAM_NOTIFY_ON_START", True) if read_telegram_settings else True
+        ),
+        telegram_allow_screenshot=(
+            _read_bool("TELEGRAM_ALLOW_SCREENSHOT", False) if read_telegram_settings else False
+        ),
+        telegram_allow_unconfirmed=(
+            _read_bool("TELEGRAM_ALLOW_UNCONFIRMED", False) if read_telegram_settings else False
+        ),
     )

@@ -62,6 +62,10 @@ def setup_logging(
         handler.close()
 
     redactor = RedactingFilter(secrets)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(redactor)
+    if logging.lastResort is not None:
+        logging.lastResort.addFilter(redactor)
 
     # markup=False matters: UI lines contain "[Button]" which Rich would treat as markup.
     console_handler = RichHandler(
