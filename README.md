@@ -194,7 +194,11 @@ mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/phil" && phil skill > "${CODEX_HOME
 
 An agent session looks like `phil screen`, decide on one action, `phil act '{"action":"click","target":"Settings"}'`, then `phil screen` to verify. Or use `phil run "Open Settings and turn on dark mode"` for Phil's own model.
 
-Prompt to give your agent: “Install Phil from https://github.com/davidaluu/Phil with uv, register its skill with `phil skill`, check my phone with `phil devices`, and ask before any consequential action.”
+Prompt to give your agent:
+
+```text
+Install Phil from https://github.com/davidaluu/Phil with uv, register its skill with `phil skill`, check my phone with `phil devices`, and ask before any consequential action.
+```
 
 ### Exit codes
 
