@@ -37,16 +37,17 @@ On Xiaomi, Redmi, and POCO phones, also enable **USB debugging (Security setting
 2. [How it works](#how-it-works)
 3. [Requirements and device setup](#requirements)
 4. [Operating Phil](#operating-phil)
-5. [Writing good tasks](#writing-good-tasks)
-6. [Logging and reports](#logging-and-reports)
-7. [Settings](#settings)
-8. [Telegram](#telegram)
-9. [Safety and privacy](#safety-and-privacy)
-10. [Troubleshooting](#troubleshooting)
-11. [Limitations](#limitations-and-differences-from-the-android-app)
-12. [Under the hood](#under-the-hood)
-13. [Development and tests](#development-and-tests)
-14. [License](#license)
+5. [Use Phil from Claude Code, Codex and other agents](#use-phil-from-claude-code-codex-and-other-agents)
+6. [Writing good tasks](#writing-good-tasks)
+7. [Logging and reports](#logging-and-reports)
+8. [Settings](#settings)
+9. [Telegram](#telegram)
+10. [Safety and privacy](#safety-and-privacy)
+11. [Troubleshooting](#troubleshooting)
+12. [Limitations](#limitations-and-differences-from-the-android-app)
+13. [Under the hood](#under-the-hood)
+14. [Development and tests](#development-and-tests)
+15. [License](#license)
 
 ---
 
@@ -174,6 +175,26 @@ text**, so keep shortcut files private. A hand-written format example is in
 | `--run NAME` | Replay a saved shortcut |
 | `--delete NAME` | Delete a saved shortcut |
 | `--version` | Print the version |
+
+## Use Phil from Claude Code, Codex and other agents
+
+Install Phil and enable USB debugging on your phone, then check the connection:
+
+```bash
+uv tool install git+https://github.com/davidaluu/Phil.git
+phil devices
+```
+
+Register the bundled skill with Claude Code or Codex:
+
+```bash
+mkdir -p ~/.claude/skills/phil && phil skill > ~/.claude/skills/phil/SKILL.md
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/phil" && phil skill > "${CODEX_HOME:-$HOME/.codex}/skills/phil/SKILL.md"
+```
+
+An agent session looks like `phil screen`, decide on one action, `phil act '{"action":"click","target":"Settings"}'`, then `phil screen` to verify. Or use `phil run "Open Settings and turn on dark mode"` for Phil's own model.
+
+Prompt to give your agent: “Install Phil from https://github.com/davidaluu/Phil with uv, register its skill with `phil skill`, check my phone with `phil devices`, and ask before any consequential action.”
 
 ### Exit codes
 

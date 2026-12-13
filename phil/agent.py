@@ -48,6 +48,35 @@ _RISKY_PATTERN = re.compile(
     r"submit|post|publish|uninstall|reset)(?![a-z])"
 )
 
+
+def action_risk_reason(
+    settings: Settings,
+    tracker: ScreenTracker,
+    action: Action,
+    *,
+    plan_step: str = "",
+    user_approved: bool = False,
+) -> str | None:
+    """Return the existing risky-action warning for a single externally chosen action."""
+    if not settings.confirm_risky or user_approved:
+        return None
+    if action.name == "tap_xy":
+        match = _RISKY_PATTERN.search(f"{action.reason} {plan_step}".lower())
+        if match is not None:
+            return f"This may be a '{match.group(1)}' action and could be hard to undo."
+        return None
+    if action.name not in {"click", "long_click"}:
+        return None
+    node = tracker.find(action.target, climb=True)
+    if node is None:
+        return None
+    label = f"{node.text} {node.desc} {node.resource_id}".lower()
+    match = _RISKY_PATTERN.search(label)
+    if match is None:
+        return None
+    return f"This looks like a '{match.group(1)}' control and may be hard to undo."
+
+
 # Extra settling time after actions that trigger bigger screen changes (multiplier on the base delay).
 _DELAY_MULTIPLIERS: dict[str, float] = {
     "launch_app": 1.5,
@@ -1510,25 +1539,15 @@ class Agent:
 
     def _risk_reason(self, ctx: _RunContext, action: Action) -> str | None:
         """Why this action needs the user's approval, or None if it can just run."""
-        if not self._settings.confirm_risky or ctx.user_approved:
-            return None
-        if action.name == "tap_xy":
-            plan_text = (
-                ctx.plan[ctx.plan_index]
-                if 0 <= ctx.plan_index < len(ctx.plan)
-                else ""
-            )
-            match = _RISKY_PATTERN.search(f"{action.reason} {plan_text}".lower())
-            if match is not None:
-                return f"This may be a '{match.group(1)}' action and could be hard to undo."
-            return None
-        if action.name not in {"click", "long_click"}:
-            return None
-        node = self._tracker.find(action.target, climb=True)
-        if node is None:
-            return None
-        label = f"{node.text} {node.desc} {node.resource_id}".lower()
-        match = _RISKY_PATTERN.search(label)
-        if match is None:
-            return None
-        return f"This looks like a '{match.group(1)}' control and may be hard to undo."
+        plan_text = (
+            ctx.plan[ctx.plan_index]
+            if 0 <= ctx.plan_index < len(ctx.plan)
+            else ""
+        )
+        return action_risk_reason(
+            self._settings,
+            self._tracker,
+            action,
+            plan_step=plan_text,
+            user_approved=ctx.user_approved,
+        )

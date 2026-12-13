@@ -20,7 +20,7 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -281,9 +281,7 @@ def _build_elements(kept: list[_Kept]) -> list[Element]:
     return elements
 
 
-def prune(
-    root: Node, ignored_packages: Iterable[str] = DEFAULT_IGNORED_PACKAGES
-) -> list[Element]:
+def prune(root: Node, ignored_packages: Iterable[str] = DEFAULT_IGNORED_PACKAGES) -> list[Element]:
     """Reduce a parsed hierarchy to the elements worth showing the model."""
     ignored = frozenset(ignored_packages)
     kept: list[_Kept] = []
@@ -300,11 +298,7 @@ def foreground_package(root: Node, ignored_packages: Iterable[str] = ()) -> str:
     while stack:
         node = stack.pop()
         stack.extend(node.children)
-        if (
-            node.package
-            and node.package not in ignored
-            and not _is_keyboard_package(node.package)
-        ):
+        if node.package and node.package not in ignored and not _is_keyboard_package(node.package):
             counts[node.package] += 1
     return counts.most_common(1)[0][0] if counts else ""
 
@@ -457,6 +451,72 @@ class ScreenTracker:
             for element in self._elements
         ]
 
+    def export_snapshot(self) -> dict[str, object] | None:
+        """Return the previous pruned screen in a form that can be stored between calls."""
+        if self._previous is None:
+            return None
+        return {
+            "digest": self._previous.digest,
+            "package": self._previous.package,
+            "elements": [
+                {
+                    "key": element.key,
+                    "depth": element.depth,
+                    "line": element.line,
+                    "text": element.text,
+                    "desc": element.desc,
+                    "traits": sorted(element.traits),
+                }
+                for element in self._previous.elements.values()
+            ],
+        }
+
+    def restore_snapshot(self, snapshot: Mapping[str, object]) -> None:
+        """Restore a pruned screen exported by ``export_snapshot`` for diffing."""
+        digest = snapshot.get("digest")
+        package = snapshot.get("package")
+        raw_elements = snapshot.get("elements")
+        if not isinstance(digest, str) or not isinstance(package, str):
+            raise ScreenError("The saved screen snapshot has invalid metadata.")
+        if not isinstance(raw_elements, list):
+            raise ScreenError("The saved screen snapshot has invalid elements.")
+
+        elements: dict[str, Element] = {}
+        for raw in raw_elements:
+            if not isinstance(raw, Mapping):
+                raise ScreenError("The saved screen snapshot contains an invalid element.")
+            key = raw.get("key")
+            depth = raw.get("depth")
+            line = raw.get("line")
+            text = raw.get("text")
+            desc = raw.get("desc")
+            traits = raw.get("traits")
+            if (
+                not isinstance(key, str)
+                or not isinstance(depth, int)
+                or isinstance(depth, bool)
+                or not isinstance(line, str)
+                or not isinstance(text, str)
+                or not isinstance(desc, str)
+                or not isinstance(traits, list)
+                or not all(isinstance(trait, str) for trait in traits)
+                or key in elements
+            ):
+                raise ScreenError("The saved screen snapshot contains an invalid element.")
+            elements[key] = Element(
+                key=key,
+                depth=depth,
+                line=line,
+                text=text,
+                desc=desc,
+                traits=frozenset(traits),
+                node=Node(),
+            )
+
+        self._previous = _Snapshot(digest, package, elements)
+        self._root = None
+        self._elements = []
+
     def update(self, xml_text: str) -> ScreenState:
         """Process a new hierarchy dump and decide what to send the model."""
         root = parse_hierarchy(xml_text)
@@ -475,10 +535,7 @@ class ScreenTracker:
             reason, header = "first step", "Current UI Tree (full \u2014 first step)"
         elif package and previous.package and package != previous.package:
             reason = f"foreground app changed to {package}"
-            header = (
-                f'Current UI Tree (full \u2014 screen changed from "{previous.package}" '
-                f'to "{package}")'
-            )
+            header = f'Current UI Tree (full \u2014 screen changed from "{previous.package}" to "{package}")'
         else:
             overlap = _overlap_ratio(previous.elements, current.elements)
             if overlap < self._threshold:
@@ -526,9 +583,7 @@ class ScreenTracker:
     def expected_keys(self, target: str | None = None, *, climb: bool = False) -> list[str]:
         """Return up to eight stable screen keys, including the resolved action target."""
         target_node = self.find(target, climb=climb) if target else None
-        target_element = next(
-            (element for element in self._elements if element.node is target_node), None
-        )
+        target_element = next((element for element in self._elements if element.node is target_node), None)
         target_key = target_element.key if target_element is not None else None
         stable = [element.key for element in self._elements if not element.key.startswith("pos:")]
         stable.sort(key=lambda key: (not key.startswith("id:"), key))
@@ -553,9 +608,7 @@ class ScreenTracker:
         if self._root is None:
             return None
         windows = [
-            node
-            for node in self._root.children
-            if node.package not in self._ignored and node.area > 0
+            node for node in self._root.children if node.package not in self._ignored and node.area > 0
         ]
         if not windows:
             return None

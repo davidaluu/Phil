@@ -11,6 +11,15 @@ dependencies = [
     "uiautomator2>=3.7.1",
 ]
 
+[project.scripts]
+phil = "phil.cli:main"
+
+[tool.setuptools]
+packages = ["phil"]
+
+[tool.setuptools.package-data]
+phil = ["SKILL.md"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
