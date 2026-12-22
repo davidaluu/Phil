@@ -66,7 +66,8 @@ def _run_adb(adb_path: str, args: Sequence[str], timeout: float) -> str:
     except FileNotFoundError as exc:
         raise DeviceError(
             f"ADB executable '{adb_path}' was not found. Install Android platform-tools "
-            "and make sure 'adb' is on your PATH (or set ADB_PATH in .env)."
+            "and make sure 'adb' is on your PATH (or set ADB_PATH in .env). "
+            "Run `phil doctor` to check your setup."
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise DeviceError(
@@ -90,6 +91,30 @@ def list_devices(adb_path: str = "adb", timeout: float = 10.0) -> list[tuple[str
         if len(parts) >= 2:
             devices.append((parts[0], parts[1]))
     return devices
+
+
+def _extract_hierarchy(output: str) -> str | None:
+    start = output.find("<?xml")
+    if start == -1:
+        start = output.find("<hierarchy")
+    end = output.rfind("</hierarchy>")
+    if start == -1 or end == -1:
+        return None
+    return output[start : end + len("</hierarchy>")]
+
+
+def dump_screen(adb_path: str, serial: str | None, timeout: float = 10.0) -> str:
+    """Read one accessibility hierarchy through the plain-ADB screen path."""
+    prefix = ["-s", serial] if serial else []
+    output = _run_adb(
+        adb_path,
+        [*prefix, "exec-out", "uiautomator", "dump", "/dev/tty"],
+        timeout,
+    )
+    xml = _extract_hierarchy(output)
+    if xml is None:
+        raise DeviceError("ADB screen dump contained no hierarchy XML.")
+    return xml
 
 
 class Device:
@@ -142,7 +167,8 @@ class Device:
                     if state != "device":
                         raise DeviceError(
                             f"Device {serial} is '{state}'. Unlock the phone and accept the "
-                            "USB debugging prompt, then try again."
+                            "USB debugging prompt, then try again. "
+                            "Run `phil doctor` to check your setup."
                         )
                     return serial
             raise DeviceError(
@@ -160,7 +186,7 @@ class Device:
                 hint = f" ADB sees: {states}. 'unauthorized' means you must accept the prompt on the phone."
             raise DeviceError(
                 "No phone detected. Connect it with USB debugging enabled, then check "
-                f"'adb devices'.{hint}"
+                f"'adb devices'.{hint} Run `phil doctor` to check your setup."
             )
         raise DeviceError(
             f"Several phones are connected ({', '.join(ready)}). "
@@ -173,7 +199,8 @@ class Device:
         except ImportError:
             logger.warning(
                 "uiautomator2 is not installed (pip install -r requirements.txt); "
-                "falling back to plain ADB, which is slower."
+                "falling back to plain ADB, which is slower. "
+                "Run `phil doctor` to check your setup."
             )
             return
         try:
@@ -181,7 +208,8 @@ class Device:
             _ = handle.info  # forces the on-phone helper to start; raises if unreachable
         except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
             logger.warning(
-                "Could not start uiautomator2 (%s); falling back to plain ADB, which is slower.",
+                "Could not start uiautomator2 (%s); falling back to plain ADB, which is slower. "
+                "Run `phil doctor` to check your setup.",
                 exc,
             )
             return
@@ -219,6 +247,33 @@ class Device:
             return xml
         return self._dump_via_adb()
 
+    def display_size(self) -> tuple[int, int] | None:
+        """Return the connected device's current window/display size.
+
+        This prefers uiautomator2's live window size and is used by screen
+        consumers before falling back to ADB commands.
+        """
+        if self._u2 is not None:
+            try:
+                window_size = getattr(self._u2, "window_size", None)
+                if callable(window_size):
+                    size = window_size()
+                    if isinstance(size, (tuple, list)) and len(size) == 2:
+                        width, height = int(size[0]), int(size[1])
+                        if width > 0 and height > 0:
+                            return width, height
+                info = getattr(self._u2, "info", None)
+                if callable(info):
+                    info = info()
+                if isinstance(info, dict):
+                    width = int(info.get("displayWidth", 0))
+                    height = int(info.get("displayHeight", 0))
+                    if width > 0 and height > 0:
+                        return width, height
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                pass
+        return None
+
     def screenshot(self) -> bytes:
         """Return the current display as PNG bytes, switching to ADB on uiautomator2 failure."""
         def capture_u2(device: Any) -> bytes:
@@ -254,7 +309,8 @@ class Device:
         except FileNotFoundError as exc:
             raise DeviceError(
                 f"ADB executable '{self._adb_path}' was not found. Install Android platform-tools "
-                "and make sure 'adb' is on your PATH (or set ADB_PATH in .env)."
+                "and make sure 'adb' is on your PATH (or set ADB_PATH in .env). "
+                "Run `phil doctor` to check your setup."
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise DeviceError("ADB screenshot command timed out.") from exc
@@ -275,12 +331,9 @@ class Device:
             except DeviceError as exc:
                 last_error = str(exc)
             else:
-                start = output.find("<?xml")
-                if start == -1:
-                    start = output.find("<hierarchy")
-                end = output.rfind("</hierarchy>")
-                if start != -1 and end != -1:
-                    return output[start : end + len("</hierarchy>")]
+                xml = _extract_hierarchy(output)
+                if xml is not None:
+                    return xml
                 last_error = output.strip()[:200] or "empty output"
             if attempt < _DUMP_ATTEMPTS:
                 time.sleep(_DUMP_RETRY_DELAY)

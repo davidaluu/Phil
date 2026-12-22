@@ -19,10 +19,7 @@ from pathlib import Path
 
 from phil.actions import Action, ActionError, ActionExecutor
 from phil.adb import Device, DeviceError, list_devices
-from phil.agent import Agent, RunStatus, action_risk_reason
 from phil.config import ConfigError, Settings, load_settings
-from phil.log import setup_logging
-from phil.model import ModelClient, ModelError
 from phil.screen import ScreenError, ScreenState, ScreenTracker
 
 EXIT_OK = 0
@@ -31,12 +28,24 @@ EXIT_CONFIRMATION = 2
 EXIT_STUCK = 3
 
 
+class _CommandArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        if self.prog == "phil doctor":
+            self.print_usage(sys.stderr)
+            self.exit(1, f"{self.prog}: error: {message}\n")
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the non-interactive command parser."""
     parser = argparse.ArgumentParser(prog="phil")
     parser.add_argument("--serial", help="Phone serial (overrides DEVICE_SERIAL).")
     parser.add_argument("--json", action="store_true", help="Print a JSON result.")
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(
+        dest="command",
+        required=True,
+        parser_class=_CommandArgumentParser,
+    )
 
     commands.add_parser("devices", help="List connected phones.")
     screen = commands.add_parser("screen", help="Read the pruned phone screen.")
@@ -46,6 +55,19 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="Run an autonomous task with Phil's model.")
     run.add_argument("task", nargs="+", help="Task for Phil to complete.")
     commands.add_parser("skill", help="Print the bundled Agent Skill.")
+    doctor = commands.add_parser("doctor", help="Check Phil's setup without changing it.")
+    doctor.add_argument("--report", action="store_true", help="Print a safe Markdown report.")
+    doctor.add_argument(
+        "--deep",
+        action="store_true",
+        help="Also start uiautomator2 and read one screen (may install its helper app).",
+    )
+    doctor.add_argument(
+        "--api", action="store_true", help="Test the configured model API and Telegram bot."
+    )
+    doctor.add_argument(
+        "--strict", action="store_true", help="Return 1 when any check is a warning."
+    )
 
     for command in commands.choices.values():
         command.add_argument("--serial", default=argparse.SUPPRESS)
@@ -81,6 +103,12 @@ def _emit_error(args: argparse.Namespace, message: str, code: int) -> int:
             summary=message,
             steps=0,
             seconds=0.0,
+            plan_first_step_seconds=None,
+            plan_complete_seconds=None,
+            settle_seconds=0.0,
+            settle_mode="fixed",
+            settle_reads=0,
+            settled=False,
         )
         _emit_json(response)
     elif args.json:
@@ -176,7 +204,11 @@ def _output_screen(state: ScreenState, tracker: ScreenTracker, *, full: bool) ->
 def _devices(args: argparse.Namespace) -> int:
     settings = _settings(args, require_api_key=False)
     devices = list_devices(settings.adb_path)
-    result = "\n".join(f"{serial}\t{state}" for serial, state in devices) if devices else "No devices found."
+    result = (
+        "\n".join(f"{serial}\t{state}" for serial, state in devices)
+        if devices
+        else "No devices found. Run `phil doctor` to check your setup."
+    )
     if args.json:
         _emit_json(_response(True, result, None))
     else:
@@ -200,6 +232,11 @@ def _screen(args: argparse.Namespace) -> int:
 
 
 def _act(args: argparse.Namespace) -> int:
+    try:
+        from phil.agent import action_risk_reason
+    except ImportError:
+        return _emit_error(args, "A required package is missing. Run `uv sync` and retry.", EXIT_ERROR)
+
     try:
         payload = json.loads(args.action)
     except json.JSONDecodeError as exc:
@@ -225,14 +262,50 @@ def _act(args: argparse.Namespace) -> int:
         return EXIT_CONFIRMATION
 
     execution = ActionExecutor(device, tracker).execute(action)
-    time.sleep(settings.stabilize_delay)
-    state = tracker.update(device.dump_ui())
+    settle_result = None
+    if settings.settle_mode == "adaptive":
+        from phil.agent import settle_adaptive
+        settle_result = settle_adaptive(
+            action.name,
+            settings,
+            device.dump_ui,
+            backend=device.backend,
+            ignored_packages=settings.ignored_packages,
+        )
+        if settle_result.slow_read_disabled:
+            logging.getLogger("phil").info(
+                "Adaptive settle disabled for this run: screen reads are slow (plain ADB)"
+            )
+        if settle_result.raw_dump is not None:
+            state = tracker.update(settle_result.raw_dump)
+        else:
+            state = tracker.update(device.dump_ui())
+    else:
+        fixed_wait = settings.stabilize_delay
+        time.sleep(fixed_wait)
+        state = tracker.update(device.dump_ui())
     _save_screen(tracker, device.serial)
     mode, text = _output_screen(state, tracker, full=False)
     if args.json:
-        _emit_json(
-            _response(execution.ok, execution.detail, None if execution.ok else execution.detail, mode, text)
+        response = _response(
+            execution.ok,
+            execution.detail,
+            None if execution.ok else execution.detail,
+            mode,
+            text,
         )
+        response.update(
+            settle_seconds=round(
+                settle_result.seconds
+                if settle_result is not None
+                else fixed_wait,
+                3,
+            ),
+            settle_mode=settings.settle_mode,
+            settle_reads=settle_result.reads if settle_result is not None else 0,
+            settled=settle_result.settled if settle_result is not None else True,
+        )
+        _emit_json(response)
     else:
         print(execution.detail)
         print(text)
@@ -242,6 +315,13 @@ def _act(args: argparse.Namespace) -> int:
 def _run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
     settings = _settings(args, require_api_key=True)
+    try:
+        from phil.agent import Agent, RunStatus
+        from phil.log import setup_logging
+        from phil.model import ModelClient, ModelError
+    except ImportError:
+        return _emit_error(args, "A required package is missing. Run `uv sync` and retry.", EXIT_ERROR)
+
     setup_logging(settings.log_level, settings.log_file, secrets=[settings.api_key])
     device = _connect_device(settings)
     confirmation: list[str] = []
@@ -256,7 +336,10 @@ def _run(args: argparse.Namespace) -> int:
         settings,
         confirm=deny_confirmation if settings.confirm_risky else None,
     )
-    result = agent.run(" ".join(args.task))
+    try:
+        result = agent.run(" ".join(args.task))
+    except ModelError as exc:
+        return _emit_error(args, str(exc), EXIT_ERROR)
     seconds = round(time.perf_counter() - started, 2)
     needs_confirmation = bool(confirmation)
     status = "needs_confirmation" if needs_confirmation else result.status.value
@@ -267,6 +350,22 @@ def _run(args: argparse.Namespace) -> int:
         summary=confirmation[0] if needs_confirmation else result.message,
         steps=result.steps,
         seconds=seconds,
+        settle_seconds=agent.settle_summary["settle_seconds"],
+        settle_mode=agent.settle_summary["settle_mode"],
+        settle_reads=agent.settle_summary["settle_reads"],
+        settled=agent.settle_summary["settled"],
+        plan_first_step_seconds=(
+            round(agent.last_plan_metrics.first_step_seconds, 3)
+            if agent.last_plan_metrics is not None
+            and agent.last_plan_metrics.first_step_seconds is not None
+            else None
+        ),
+        plan_complete_seconds=(
+            round(agent.last_plan_metrics.complete_seconds, 3)
+            if agent.last_plan_metrics is not None
+            and agent.last_plan_metrics.complete_seconds is not None
+            else None
+        ),
     )
     _emit_json(response)
     if needs_confirmation:
@@ -287,7 +386,14 @@ def _skill(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one non-interactive Phil command and return its exit code."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        message = f"unrecognized arguments: {' '.join(unknown)}"
+        if args.command == "doctor":
+            print(f"phil doctor: error: {message}", file=sys.stderr)
+            raise SystemExit(1)
+        parser.error(message)
     previous_logging_disable = logging.root.manager.disable
     if args.json:
         logging.disable(logging.CRITICAL)
@@ -302,8 +408,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run(args)
         if args.command == "skill":
             return _skill(args)
+        if args.command == "doctor":
+            from phil.doctor import main as doctor_main
+
+            return doctor_main(args)
         return _emit_error(args, f"Unknown command: {args.command}", EXIT_ERROR)
-    except (ActionError, ConfigError, DeviceError, ModelError, OSError, ScreenError, ValueError) as exc:
+    except (ActionError, ConfigError, DeviceError, OSError, ScreenError, ValueError) as exc:
         return _emit_error(args, str(exc), EXIT_ERROR)
     finally:
         if args.json:

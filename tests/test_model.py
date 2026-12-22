@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 David Aluu
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -13,6 +14,7 @@ from phil.model import (
     ModelResponseError,
     parse_json_object,
 )
+from phil.plan_stream import PlanStreamParser
 
 
 def test_parse_plain_fenced_and_chatty_json():
@@ -57,6 +59,15 @@ def test_json_mode_and_temperature_are_configurable():
     assert calls[0]["temperature"] == 0.2
 
 
+def test_complete_can_bound_completion_tokens():
+    calls = []
+    client = make_client("ok", calls=calls)
+
+    client.complete("sys", "user", max_completion_tokens=16)
+
+    assert calls[0]["max_completion_tokens"] == 16
+
+
 def test_empty_reply_raises():
     with pytest.raises(ModelResponseError):
         make_client("   ").complete("s", "u")
@@ -97,3 +108,76 @@ def test_image_capability_rejection_has_specific_nonfatal_error():
 
     assert raised.value.fatal is False
     assert "secret image bytes" not in str(raised.value)
+
+
+def test_plan_stream_parser_releases_only_closed_decoded_strings():
+    parser = PlanStreamParser()
+    first = (
+        'preamble {"other":{"plan":["ignore"]}, "plan":'
+        '["first \\"quoted\\" \\\\ path", "line\\nbreak", "par'
+    )
+
+    assert parser.feed(first) == ['first "quoted" \\ path', "line\nbreak"]
+    assert parser.feed('tial"]}') == ["partial"]
+    assert parser.array_complete
+
+
+def test_plan_stream_parser_stops_on_non_string_array_item():
+    parser = PlanStreamParser()
+
+    assert parser.feed('{"plan":["ready",{"not":"a step"},"later"]}') == ["ready"]
+    assert parser.unsupported
+
+
+def test_stream_complete_uses_json_mode_temperature_and_usage():
+    chunks = [
+        SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content='{"plan":["one"]}'))],
+            usage=None,
+        ),
+        SimpleNamespace(
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=5),
+        ),
+    ]
+    calls = []
+
+    class FakeStream:
+        closed = False
+
+        def __iter__(self):
+            return iter(chunks)
+
+        def close(self):
+            self.closed = True
+
+    stream = FakeStream()
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return stream
+
+    client = ModelClient(
+        Settings(api_key="k", temperature=0.25),
+        client=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        ),
+    )
+    received = []
+    closers = []
+    result = client.stream_complete(
+        "system",
+        "user",
+        model="planner",
+        on_content=received.append,
+        cancelled=Event(),
+        set_stream_closer=closers.append,
+    )
+
+    assert received == ['{"plan":["one"]}']
+    assert result.input_tokens == 12 and result.output_tokens == 5
+    assert calls[0]["stream"] is True
+    assert calls[0]["stream_options"] == {"include_usage": True}
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    assert calls[0]["temperature"] == 0.25
+    assert stream.closed and closers

@@ -316,6 +316,20 @@ def _md5(text: str) -> str:
     return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
+def screen_hash(
+    xml_text: str,
+    ignored_packages: Iterable[str] = DEFAULT_IGNORED_PACKAGES,
+) -> str:
+    """Hash the same pruned and rendered tree used by ``ScreenTracker``.
+
+    This is intentionally state-free: it parses and renders a dump, but never
+    updates the tracker or its previous-screen snapshot.
+    """
+    root = parse_hierarchy(xml_text)
+    elements = prune(root, ignored_packages)
+    return _md5(render_tree(elements))
+
+
 def _truncate_tree(elements: list[Element]) -> str:
     lines: list[str] = []
     used = 0

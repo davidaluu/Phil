@@ -350,6 +350,25 @@ class ProgressReporter:
                 self.lines = ["Plan: " + "  ".join(
                     f"{index}. {step[:100]}" for index, step in enumerate(self.plan[:5], 1)
                 )]
+        elif kind == "plan_step_added":
+            step = str(event.get("step", "")).strip()
+            if step:
+                index = event.get("index")
+                if isinstance(index, int) and index == len(self.plan) + 1:
+                    self.plan.append(step)
+                elif isinstance(index, int) and 1 <= index <= len(self.plan):
+                    self.plan[index - 1] = step
+                elif not isinstance(index, int):
+                    self.plan.append(step)
+                if self.progress_mode in {"steps", "summary"}:
+                    plan_line = "Plan: " + "  ".join(
+                        f"{number}. {item[:100]}"
+                        for number, item in enumerate(self.plan[:5], 1)
+                    )
+                    if self.lines and self.lines[0].startswith("Plan:"):
+                        self.lines[0] = plan_line
+                    else:
+                        self.lines.insert(0, plan_line)
         elif kind == "step_started" and self.progress_mode == "steps":
             step = str(event.get("plan_step", "")).strip()
             if step:

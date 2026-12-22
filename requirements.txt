@@ -5,3 +5,5 @@ openai
 rich
 Pillow
 python-telegram-bot
+aiortc
+av

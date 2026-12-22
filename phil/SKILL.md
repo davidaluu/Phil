@@ -4,6 +4,10 @@ Use Phil when you need an outside agent to inspect or operate the user's connect
 
 ## Agent loop
 
+If a Phil command fails or the setup is uncertain, run `phil doctor --json`
+first and use its check details to diagnose the problem. Do not use `--deep`
+unless testing uiautomator2 is necessary; it may install a helper app on the phone.
+
 1. Run `phil screen` and inspect the returned screen.
 2. Decide on one safe next action.
 3. Run `phil act '<JSON action>'`.
@@ -22,6 +26,7 @@ phil act '{"action":"type","target":"Search","text":"Wi-Fi"}'
 phil act '{"action":"back"}'
 phil run "Open Settings and turn on dark mode"
 phil skill
+phil doctor --json
 ```
 
 Use `--serial DEVICE` to select a phone and `--json` for machine-readable output. The JSON response is:

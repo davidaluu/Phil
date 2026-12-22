@@ -273,6 +273,7 @@ def replay_shortcut(
     overlap_threshold: float,
     stabilize_delay: float,
     should_stop: Callable[[], bool] | None = None,
+    settle_after_action: Callable[[Action], str | None] | None = None,
 ) -> ReplayOutcome:
     """Replay matching shortcut steps and stop at the first step needing AI fallback."""
     started = time.perf_counter()
@@ -287,6 +288,7 @@ def replay_shortcut(
         overlap_threshold=overlap_threshold,
         stabilize_delay=stabilize_delay,
         should_stop=should_stop or (lambda: False),
+        settle_after_action=settle_after_action,
     )
     logger.info(
         "Shortcut replay finished in %.2f seconds (%d steps replayed)",
@@ -307,15 +309,21 @@ def _replay_steps(
     overlap_threshold: float,
     stabilize_delay: float,
     should_stop: Callable[[], bool],
+    settle_after_action: Callable[[Action], str | None] | None = None,
 ) -> ReplayOutcome:
     tracker.reset()
     replayed: list[dict[str, Any]] = []
     history: list[str] = []
+    pending_raw: str | None = None
     for index, step in enumerate(shortcut.steps):
         if should_stop():
             return ReplayOutcome(False, True, replayed, history, "Stopped by user.")
         try:
-            tracker.update(read_screen())
+            if pending_raw is not None:
+                tracker.update(pending_raw)
+                pending_raw = None
+            else:
+                tracker.update(read_screen())
         except (DeviceError, ScreenError) as exc:
             return _fallback(shortcut, index, replayed, history, f"could not read screen: {exc}")
 
@@ -354,7 +362,10 @@ def _replay_steps(
         replayed.append({"action": action.as_dict(), "expects": list(expects)})
         history.append(f"{len(history) + 1}. {action.signature} -> OK: {result.detail}")
         if index + 1 < len(shortcut.steps):
-            sleep(stabilize_delay)
+            if settle_after_action is not None:
+                pending_raw = settle_after_action(action)
+            else:
+                sleep(stabilize_delay)
 
     return ReplayOutcome(True, False, replayed, history)
 

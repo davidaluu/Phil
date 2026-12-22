@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -19,7 +20,14 @@ from typing import Any, Protocol
 from phil.actions import CONTROL_ACTIONS, Action, ActionError, ActionExecutor, ExecutionResult
 from phil.adb import Device, DeviceError
 from phil.config import Settings
-from phil.model import ModelError, ModelImageUnsupportedError
+from phil.model import (
+    ModelError,
+    ModelImageUnsupportedError,
+    ModelResponseError,
+    PlanStreamingUnsupportedError,
+    parse_json_object,
+)
+from phil.plan_stream import PlanStreamParser, StreamingPlan
 from phil.prompts import (
     build_agent_prompt,
     build_agent_user_prompt,
@@ -31,7 +39,7 @@ from phil.prompts import (
     build_verification_user_prompt,
 )
 from phil.runs import RunRecorder, RunStore, timestamp_now
-from phil.screen import ScreenError, ScreenState, ScreenTracker
+from phil.screen import ScreenError, ScreenState, ScreenTracker, screen_hash
 from phil.shortcuts import RunCapture, Shortcut, record_step, replay_shortcut
 from phil.vision import Screenshot, pillow_available, prepare_screenshot, save_screenshot
 
@@ -51,7 +59,7 @@ _RISKY_PATTERN = re.compile(
 
 def action_risk_reason(
     settings: Settings,
-    tracker: ScreenTracker,
+    tracker: ScreenTracker | None,
     action: Action,
     *,
     plan_step: str = "",
@@ -66,6 +74,8 @@ def action_risk_reason(
             return f"This may be a '{match.group(1)}' action and could be hard to undo."
         return None
     if action.name not in {"click", "long_click"}:
+        return None
+    if tracker is None:
         return None
     node = tracker.find(action.target, climb=True)
     if node is None:
@@ -86,6 +96,124 @@ _DELAY_MULTIPLIERS: dict[str, float] = {
     "quick_settings": 1.3,
     "type": 0.7,
 }
+
+_SETTLE_MIN_MULTIPLIERS: dict[str, float] = {
+    "scroll": 1.5,
+    "swipe": 1.5,
+    "type": 0.5,
+    "launch_app": 2.5,
+    "home": 2.5,
+    "recents": 2.5,
+    "notifications": 2.5,
+    "quick_settings": 2.5,
+}
+_SETTLE_MAX_MULTIPLIERS: dict[str, float] = {
+    "launch_app": 1.5,
+    "home": 1.5,
+    "recents": 1.5,
+    "notifications": 1.5,
+    "quick_settings": 1.5,
+}
+
+
+@dataclass(frozen=True)
+class SettlingResult:
+    """Outcome of one adaptive settle step."""
+
+    raw_dump: str | None
+    seconds: float
+    reads: int
+    settled: bool
+    max_reached: bool
+    slow_read_disabled: bool = False
+
+
+def settle_adaptive(
+    action_name: str,
+    settings: Settings,
+    read_screen: Callable[[], str],
+    *,
+    backend: str = "uiautomator2",
+    ignored_packages: Iterable[str] = (),
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    should_stop: Callable[[], bool] | None = None,
+) -> SettlingResult:
+    """Poll the pruned screen until consecutive reads match or the cap is reached."""
+    stop = should_stop or (lambda: False)
+    minimum = settings.settle_min_seconds * _SETTLE_MIN_MULTIPLIERS.get(action_name, 1.0)
+    max_seconds = settings.settle_max_seconds * _SETTLE_MAX_MULTIPLIERS.get(action_name, 1.0)
+    fixed_wait = settings.stabilize_delay * _DELAY_MULTIPLIERS.get(action_name, 1.0)
+    started = monotonic()
+
+    remaining = max(0.0, minimum)
+    while remaining > 0 and not stop():
+        interval = min(0.1, remaining)
+        sleep(interval)
+        remaining -= interval
+    if stop():
+        return SettlingResult(None, max(0.0, monotonic() - started), 0, False, False)
+
+    previous_hash: str | None = None
+    latest_raw: str | None = None
+    consecutive = 0
+    reads = 0
+    slow_read_disabled = False
+
+    while monotonic() - started < max_seconds and not stop():
+        read_started = monotonic()
+        reads += 1
+        try:
+            raw = read_screen()
+            current_hash = screen_hash(raw, ignored_packages)
+            read_seconds = max(0.0, monotonic() - read_started)
+            latest_raw = raw
+            matched = previous_hash is not None and current_hash == previous_hash
+            consecutive = consecutive + 1 if matched else 1
+            previous_hash = current_hash
+            logger.debug(
+                "Adaptive settle read %d: hash %s, matched previous=%s",
+                reads,
+                current_hash[:8],
+                "yes" if matched else "no",
+            )
+            if backend == "adb" or read_seconds > fixed_wait:
+                slow_read_disabled = backend == "adb" or read_seconds > fixed_wait
+                if slow_read_disabled:
+                    break
+            if consecutive >= settings.settle_stable_reads:
+                return SettlingResult(
+                    latest_raw,
+                    max(0.0, monotonic() - started),
+                    reads,
+                    True,
+                    False,
+                    False,
+                )
+        except (DeviceError, ScreenError):
+            consecutive = 0
+            logger.debug("Adaptive settle read %d: failed read", reads)
+
+        if stop():
+            break
+        elapsed = monotonic() - started
+        if elapsed >= max_seconds or elapsed >= fixed_wait:
+            break
+        pause = min(settings.settle_poll_seconds, max(0.0, max_seconds - elapsed))
+        remaining = pause
+        while remaining > 0 and not stop():
+            interval = min(0.1, remaining)
+            sleep(interval)
+            remaining -= interval
+
+    return SettlingResult(
+        latest_raw,
+        max(0.0, monotonic() - started),
+        reads,
+        False,
+        monotonic() - started >= max_seconds,
+        slow_read_disabled,
+    )
 
 
 class SupportsJsonCompletion(Protocol):
@@ -157,6 +285,37 @@ class _RunContext:
     event_hook: Callable[[dict[str, Any]], None] | None = None
     confirm_callback: Callable[[str], bool] | None = None
     confirm_action: Callable[[str, Action, bool], bool] | None = None
+    streaming_plan: StreamingPlan | None = None
+    streaming_thread: threading.Thread | None = None
+    streaming_detached: bool = False
+    plan_incomplete: bool = False
+    plan_failure_logged: bool = False
+    plan_usage_recorded: bool = False
+    plan_wait_seconds: float = 0.0
+    plan_steps_started_before_complete: int = 0
+    plan_replaced: bool = False
+    fallback_goal_added: bool = False
+    settle_seconds: float = 0.0
+    settle_action_count: int = 0
+    settle_early_count: int = 0
+    settle_max_count: int = 0
+    settle_fixed_estimate: float = 0.0
+    settle_last: SettlingResult | None = None
+    settle_max_streak: int = 0
+    settle_slow_warning_logged: bool = False
+    settle_adaptive_disabled: bool = False
+    settle_raw_dump: str | None = None
+    settle_raw_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class PlanMetrics:
+    """Timing and overlap statistics for one streamed plan."""
+
+    first_step_seconds: float | None
+    complete_seconds: float | None
+    steps_started_before_complete: int
+    wait_seconds: float
 
 
 @dataclass
@@ -199,9 +358,11 @@ class Agent:
         self._last_run: RunCapture | None = None
         self._run_store = RunStore(settings.records_dir)
         self._recorder: RunRecorder | None = None
+        self._last_plan_metrics: PlanMetrics | None = None
         self._vision_enabled = False
         self._vision_stats = _VisionStats()
         self._pillow_missing_warned = False
+        self._streaming_prompt_enabled = False
         self._reset_vision(check_pillow=False)
 
     # ------------------------------------------------------------------ public
@@ -210,6 +371,43 @@ class Agent:
     def last_run(self) -> RunCapture | None:
         """The most recent run, including whether it completed successfully."""
         return self._last_run
+
+    @property
+    def last_plan_metrics(self) -> PlanMetrics | None:
+        """Timing metrics for the most recent run when a plan stream was started."""
+        return self._last_plan_metrics
+
+    @property
+    def settle_summary(self) -> dict[str, float | int | str]:
+        """Adaptive settle totals for CLI/run summaries."""
+        ctx = self._active_context
+        if ctx is None:
+            return {
+                "settle_seconds": 0.0,
+                "settle_mode": self._settings.settle_mode,
+                "settle_reads": 0,
+                "settled": False,
+                "settle_actions": 0,
+                "settle_average_seconds": 0.0,
+                "settle_early_count": 0,
+                "settle_max_count": 0,
+                "settle_saved_seconds": 0.0,
+            }
+        total = ctx.settle_seconds
+        count = ctx.settle_action_count
+        return {
+            "settle_seconds": round(total, 3),
+            "settle_mode": self._settings.settle_mode,
+            "settle_reads": ctx.settle_last.reads if ctx.settle_last is not None else 0,
+            "settled": ctx.settle_last.settled if ctx.settle_last is not None else False,
+            "settle_actions": count,
+            "settle_average_seconds": round(total / count, 3) if count else 0.0,
+            "settle_early_count": ctx.settle_early_count,
+            "settle_max_count": ctx.settle_max_count,
+            "settle_saved_seconds": round(
+                max(0.0, ctx.settle_fixed_estimate - total), 3
+            ),
+        }
 
     def run(
         self,
@@ -236,35 +434,28 @@ class Agent:
         )
         self._active_context = ctx
         self._last_run = None
+        self._last_plan_metrics = None
         self._reset_vision()
         self._recorder = RunRecorder(self._run_store, goal, mode="ai")
         self._run_store.ensure()
         self._tracker.reset()
         logger.info("Goal: %s", goal)
         try:
-            plan = self._make_plan(goal)
-        except ModelError as exc:
-            logger.error("Could not create a plan: %s", exc)
-            self._last_run = RunCapture(goal, [], [], False)
-            result = RunResult(RunStatus.FAILED, 0, f"Model error while planning: {exc}")
-            self._finish_record(ctx=None, result=result)
-            self._log_vision_summary()
-            self._emit(ctx, "finished", status=result.status.value, message=result.message, steps=0)
-            return result
+            result = self._run_plan_and_loop(ctx)
+        finally:
+            plan_error = self._finish_plan_stream(ctx)
+            self._last_plan_metrics = self._plan_metrics(ctx)
+        if plan_error is not None:
+            result = RunResult(
+                RunStatus.FAILED,
+                result.steps,
+                f"Model error while planning: {plan_error}",
+            )
 
-        criteria = getattr(self, "_last_success_criteria", [])
-        logger.info("[PLANNER] Generated %d initial steps.", len(plan))
-        logger.info("[PLANNER] Defined %d success criteria.", len(criteria))
-        for criterion in criteria:
-            logger.info("[PLANNER] Success criterion: %s", criterion)
-        logger.info("Plan:\n%s", "\n".join(f"  {i}. {step}" for i, step in enumerate(plan, 1)))
-        ctx.plan = plan
-        ctx.success_criteria = criteria
-        self._emit(ctx, "plan", steps=list(plan))
-        result = self._loop(ctx)
         self._capture_run(ctx, result)
         self._finish_record(ctx=ctx, result=result)
         self._log_vision_summary()
+        self._log_settle_summary()
         self._emit(
             ctx, "finished", status=result.status.value, message=result.message, steps=result.steps
         )
@@ -280,6 +471,7 @@ class Agent:
         confirm_action: Callable[[str, Action, bool], bool] | None = None,
     ) -> RunResult:
         """Replay a shortcut, falling back to the AI from the first unsafe step."""
+        self._last_plan_metrics = None
         self._active_context = _RunContext(
             goal=shortcut.goal,
             plan=list(shortcut.plan) or [shortcut.goal],
@@ -334,6 +526,11 @@ class Agent:
             overlap_threshold=self._settings.shortcut_overlap,
             stabilize_delay=self._settings.stabilize_delay,
             should_stop=ctx.should_stop,
+            settle_after_action=(
+                (lambda action: self._settle_after_action(ctx, action).raw_dump)
+                if self._settings.settle_mode == "adaptive"
+                else None
+            ),
         )
         ctx.recorded_steps.extend(outcome.replayed_steps)
         ctx.history.extend(outcome.history)
@@ -345,6 +542,7 @@ class Agent:
                 self._capture_run(ctx, result)
                 self._finish_record(ctx=ctx, result=result, run_type={"kind": "shortcut"})
                 self._log_vision_summary()
+                self._log_settle_summary()
                 self._emit(
                     ctx,
                     "finished",
@@ -397,6 +595,7 @@ class Agent:
             },
         )
         self._log_vision_summary()
+        self._log_settle_summary()
         self._emit(
             ctx, "finished", status=result.status.value, message=result.message, steps=result.steps
         )
@@ -409,6 +608,309 @@ class Agent:
             ctx.event_hook({"event": event, **data})
         except Exception:
             logger.warning("Agent event hook failed.")
+
+    def _run_plan_and_loop(self, ctx: _RunContext) -> RunResult:
+        if self._settings.plan_streaming:
+            result = self._start_streaming_plan(ctx)
+            if result is not None:
+                return result
+        else:
+            result = self._load_synchronous_plan(ctx)
+            if result is not None:
+                return result
+
+        if ctx.streaming_plan is not None:
+            plan_error = self._sync_streaming_plan(ctx)
+            if plan_error is not None:
+                return RunResult(
+                    RunStatus.FAILED, 0, f"Model error while planning: {plan_error}"
+                )
+        return self._loop(ctx)
+
+    def _load_synchronous_plan(self, ctx: _RunContext) -> RunResult | None:
+        self._streaming_prompt_enabled = False
+        self._refresh_agent_prompt()
+        try:
+            plan = self._make_plan(ctx.goal)
+        except ModelError as exc:
+            logger.error("Could not create a plan: %s", exc)
+            ctx.plan = []
+            ctx.success_criteria = []
+            return RunResult(RunStatus.FAILED, 0, f"Model error while planning: {exc}")
+
+        self._install_plan(ctx, plan, getattr(self, "_last_success_criteria", []))
+        return None
+
+    def _install_plan(
+        self, ctx: _RunContext, plan: list[str], criteria: list[str]
+    ) -> None:
+        logger.info("[PLANNER] Generated %d initial steps.", len(plan))
+        logger.info("[PLANNER] Defined %d success criteria.", len(criteria))
+        for criterion in criteria:
+            logger.info("[PLANNER] Success criterion: %s", criterion)
+        logger.info("Plan:\n%s", "\n".join(f"  {i}. {step}" for i, step in enumerate(plan, 1)))
+        ctx.plan = list(plan)
+        ctx.success_criteria = list(criteria)
+        self._emit(ctx, "plan", steps=list(plan))
+
+    def _start_streaming_plan(self, ctx: _RunContext) -> RunResult | None:
+        stream_method = getattr(self._model, "stream_complete", None)
+        if not callable(stream_method):
+            return self._load_synchronous_plan(ctx)
+
+        stream = StreamingPlan()
+        ctx.streaming_plan = stream
+        self._streaming_prompt_enabled = True
+        self._refresh_agent_prompt()
+        self._emit(ctx, "plan", steps=[], streaming=True)
+        worker = threading.Thread(
+            target=self._stream_plan_worker,
+            args=(ctx, stream, stream_method),
+            name="phil-plan-stream",
+            daemon=True,
+        )
+        ctx.streaming_thread = worker
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            logger.warning("Could not start the streaming planner (%s); using the normal planner.", exc)
+            ctx.streaming_plan = None
+            ctx.streaming_thread = None
+            return self._load_synchronous_plan(ctx)
+
+        if self._settings.plan_prefetch_screen and not ctx.should_stop():
+            screen = self._observe(ctx)
+            if isinstance(screen, RunResult):
+                return screen
+
+        while not ctx.should_stop():
+            stream.wait_for_step(0, timeout=0.1)
+            steps, done, failed = stream.snapshot()
+            if steps or done or failed is not None:
+                break
+
+        if ctx.should_stop():
+            return RunResult(RunStatus.ABORTED, 0, "Stopped by user.")
+
+        steps, done, failed = stream.snapshot()
+        if steps:
+            self._sync_streaming_plan(ctx)
+            return None
+
+        self._stop_streaming_worker(ctx, cancel=not done)
+        if isinstance(failed, ModelError) and failed.fatal:
+            return RunResult(RunStatus.FAILED, 0, f"Model error while planning: {failed}")
+
+        if failed is not None:
+            logger.warning("Streaming planner failed before step 1 (%s); using the normal planner.", failed)
+        else:
+            logger.warning("Streaming planner produced no complete first step; using the normal planner.")
+        ctx.streaming_plan = None
+        ctx.streaming_thread = None
+        return self._load_synchronous_plan(ctx)
+
+    def _stream_plan_worker(
+        self,
+        ctx: _RunContext,
+        stream: StreamingPlan,
+        stream_method: Callable[..., Any],
+    ) -> None:
+        parser = PlanStreamParser(max_steps=self._settings.max_plan_steps)
+        call_started = time.perf_counter()
+
+        def publish_step(step: str) -> None:
+            if ctx.streaming_detached:
+                return
+            stream.append_step(step)
+            index = len(stream.steps)
+            logger.info("Plan step %d: %s", index, step)
+            if index == 1 and stream.first_step_seconds is not None:
+                logger.info("Plan step 1 ready after %.1fs", stream.first_step_seconds)
+            self._emit(ctx, "plan_step_added", index=index, step=step)
+
+        def accept_content(content: str) -> None:
+            for step in parser.feed(content):
+                publish_step(step)
+            if parser.limit_reached:
+                stream.cancel()
+
+        try:
+            result = stream_method(
+                self._planner_prompt,
+                build_planner_user_prompt(ctx.goal),
+                model=self._settings.planner_model,
+                on_content=accept_content,
+                cancelled=stream.cancel_event,
+                set_stream_closer=stream.set_stream_closer,
+            )
+            call_seconds = time.perf_counter() - call_started
+
+            if result.cancelled:
+                if parser.limit_reached:
+                    stream.finish(
+                        input_tokens=result.input_tokens,
+                        output_tokens=result.output_tokens,
+                        model_call_seconds=call_seconds,
+                    )
+                    self._log_streamed_plan_complete(stream)
+                else:
+                    stream.finish(
+                        failed=PlanStreamingUnsupportedError(
+                            "The planner stream was cancelled before it completed."
+                        ),
+                        model_call_seconds=call_seconds,
+                    )
+                return
+
+            try:
+                payload = parse_json_object(result.text)
+            except ModelResponseError as exc:
+                raise PlanStreamingUnsupportedError(
+                    "The planner returned unusable JSON while streaming."
+                ) from exc
+            raw_plan = payload.get("plan")
+            if not isinstance(raw_plan, list):
+                raise PlanStreamingUnsupportedError(
+                    "The streamed planner response did not contain a plan list."
+                )
+
+            final_steps = [
+                str(item).strip()
+                for item in raw_plan
+                if str(item).strip()
+            ][: self._settings.max_plan_steps]
+            streamed_steps = stream.steps
+            if (
+                len(final_steps) < len(streamed_steps)
+                or final_steps[: len(streamed_steps)] != streamed_steps
+            ):
+                raise PlanStreamingUnsupportedError(
+                    "reconciliation mismatch; keeping the steps already streamed"
+                )
+            if not final_steps:
+                raise PlanStreamingUnsupportedError(
+                    "The completed planner response contained no usable plan steps."
+                )
+
+            for step in final_steps[len(streamed_steps) :]:
+                publish_step(step)
+
+            raw_criteria = payload.get("success_criteria")
+            criteria = (
+                [
+                    item.strip()
+                    for item in raw_criteria
+                    if isinstance(item, str) and item.strip()
+                ]
+                if isinstance(raw_criteria, list)
+                else []
+            )
+            stream.finish(
+                success_criteria=criteria,
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                model_call_seconds=call_seconds,
+            )
+            if not criteria:
+                logger.warning(
+                    "Planner returned no reliable success criteria; verification will remain conservative."
+                )
+            self._log_streamed_plan_complete(stream)
+        except ModelError as exc:
+            stream.finish(failed=exc, model_call_seconds=time.perf_counter() - call_started)
+        except Exception as exc:
+            logger.exception("Unexpected error in the streaming planner.")
+            stream.finish(
+                failed=PlanStreamingUnsupportedError(
+                    f"Streaming planner failed: {exc}"
+                ),
+                model_call_seconds=time.perf_counter() - call_started,
+            )
+
+    @staticmethod
+    def _log_streamed_plan_complete(stream: StreamingPlan) -> None:
+        steps, _, _ = stream.snapshot()
+        _, first_step, total, _, _, _ = stream.metadata_snapshot()
+        if total is None:
+            return
+        first = first_step if first_step is not None else 0.0
+        logger.info(
+            "Plan complete: %d steps in %.1fs (the first step was ready at %.1fs)",
+            len(steps),
+            total,
+            first,
+        )
+
+    def _sync_streaming_plan(self, ctx: _RunContext) -> ModelError | None:
+        stream = ctx.streaming_plan
+        if stream is None or ctx.streaming_detached:
+            return None
+        steps, done, failed = stream.snapshot()
+        ctx.plan = steps
+        if ctx.fallback_goal_added:
+            ctx.plan.append(ctx.goal)
+        criteria, _, _, _, _, _ = stream.metadata_snapshot()
+        if criteria:
+            ctx.success_criteria = criteria
+        self._record_streaming_plan_usage(ctx, stream, done)
+
+        if failed is not None:
+            if isinstance(failed, ModelError) and failed.fatal:
+                return failed
+            ctx.plan_incomplete = True
+            if steps and not ctx.plan_failure_logged:
+                logger.warning(
+                    "Streaming plan is incomplete (%s); continuing from the known steps and goal.",
+                    failed,
+                )
+                ctx.plan_failure_logged = True
+        elif done and stream.is_complete():
+            ctx.plan_incomplete = False
+        return None
+
+    def _record_streaming_plan_usage(
+        self, ctx: _RunContext, stream: StreamingPlan, done: bool
+    ) -> None:
+        if not done or ctx.plan_usage_recorded or self._recorder is None:
+            return
+        _, _, _, tokens_in, tokens_out, seconds = stream.metadata_snapshot()
+        if seconds is not None:
+            self._recorder.model_call(
+                model=self._settings.planner_model,
+                seconds=seconds,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+            )
+        ctx.plan_usage_recorded = True
+
+    def _stop_streaming_worker(self, ctx: _RunContext, *, cancel: bool) -> None:
+        stream = ctx.streaming_plan
+        worker = ctx.streaming_thread
+        if stream is not None and cancel and not stream.done:
+            stream.cancel()
+        if worker is not None and worker.ident is not None:
+            worker.join()
+
+    def _finish_plan_stream(self, ctx: _RunContext) -> ModelError | None:
+        stream = ctx.streaming_plan
+        if stream is None:
+            return None
+        self._stop_streaming_worker(ctx, cancel=not stream.done)
+        return self._sync_streaming_plan(ctx)
+
+    @staticmethod
+    def _plan_metrics(ctx: _RunContext) -> PlanMetrics | None:
+        stream = ctx.streaming_plan
+        if stream is None:
+            return None
+        _, first_step, total, _, _, _ = stream.metadata_snapshot()
+        complete = total if stream.is_complete() and not ctx.plan_incomplete else None
+        return PlanMetrics(
+            first_step_seconds=first_step,
+            complete_seconds=complete,
+            steps_started_before_complete=ctx.plan_steps_started_before_complete,
+            wait_seconds=ctx.plan_wait_seconds,
+        )
 
     def _cooperative_sleep(self, seconds: float) -> None:
         context = self._active_context
@@ -433,9 +935,12 @@ class Agent:
             return False
         return ctx.confirm_callback(message)
 
-    def _reset_vision(self, *, check_pillow: bool = True) -> None:
+    def _reset_vision(
+        self, *, check_pillow: bool = True, plan_streaming: bool = False
+    ) -> None:
         """Start fresh optional-vision state for a run or shortcut handover."""
         self._vision_stats = _VisionStats()
+        self._streaming_prompt_enabled = plan_streaming
         if check_pillow:
             self._vision_enabled = self._settings.vision_enabled
         if check_pillow and self._vision_enabled and not pillow_available():
@@ -447,8 +952,13 @@ class Agent:
             self._vision_enabled = False
         elif check_pillow:
             self._pillow_missing_warned = False
+        self._refresh_agent_prompt()
+
+    def _refresh_agent_prompt(self) -> None:
         self._agent_prompt = build_agent_prompt(
-            self._settings.stuck_threshold, vision=self._vision_enabled
+            self._settings.stuck_threshold,
+            vision=self._vision_enabled,
+            plan_streaming=self._streaming_prompt_enabled,
         )
 
     def _log_vision_summary(self) -> None:
@@ -464,6 +974,18 @@ class Agent:
             reasons,
             self._vision_stats.estimated_extra_tokens,
             self._vision_stats.extra_seconds,
+        )
+
+    def _log_settle_summary(self) -> None:
+        summary = self.settle_summary
+        logger.info(
+            "Settle summary: total %.2fs, average %.2fs/action, "
+            "settled early %d, hit maximum %d, estimated saved %.2fs",
+            summary["settle_seconds"],
+            summary["settle_average_seconds"],
+            summary["settle_early_count"],
+            summary["settle_max_count"],
+            summary["settle_saved_seconds"],
         )
 
     def _capture_action_step(
@@ -531,9 +1053,16 @@ class Agent:
         self._recorder.add_step(step)
 
     def _capture_run(self, ctx: _RunContext, result: RunResult) -> None:
+        plan = list(ctx.plan)
+        if (
+            ctx.streaming_plan is not None
+            and not ctx.streaming_detached
+            and not ctx.plan_replaced
+        ):
+            plan = ctx.streaming_plan.steps
         self._last_run = RunCapture(
             goal=ctx.goal,
-            plan=list(ctx.plan),
+            plan=plan,
             steps=list(ctx.recorded_steps),
             completed=result.success,
             password_type_targeted=ctx.password_type_targeted,
@@ -850,6 +1379,17 @@ class Agent:
                 f"Cannot continue reliably after {ctx.replan_attempts} replanning attempts. {reason}",
             )
 
+        if ctx.streaming_plan is not None and not ctx.streaming_detached:
+            plan_error = self._sync_streaming_plan(ctx)
+            if plan_error is not None:
+                return RunResult(
+                    RunStatus.FAILED, step, f"Model error while planning: {plan_error}"
+                )
+            ctx.streaming_detached = True
+            self._streaming_prompt_enabled = False
+            self._refresh_agent_prompt()
+            self._stop_streaming_worker(ctx, cancel=not ctx.streaming_plan.done)
+
         ctx.replan_attempts += 1
         logger.info(
             "[PLANNER] Revising remaining plan (replan %d/%d): %s",
@@ -895,6 +1435,9 @@ class Agent:
 
         completed = ctx.plan[:ctx.plan_index]
         ctx.plan = completed + replacement
+        ctx.plan_replaced = True
+        ctx.plan_incomplete = False
+        ctx.fallback_goal_added = False
         ctx.plan_index = len(completed)
         if ctx.plan_index >= len(ctx.plan):
             ctx.plan_index = max(0, len(ctx.plan) - 1)
@@ -1008,12 +1551,25 @@ class Agent:
         for step in range(ctx.completed_steps + 1, max_steps + 1):
             if ctx.should_stop():
                 return RunResult(RunStatus.ABORTED, step - 1, "Stopped by user.")
+            plan_error = self._sync_streaming_plan(ctx)
+            if plan_error is not None:
+                return RunResult(
+                    RunStatus.FAILED, step - 1, f"Model error while planning: {plan_error}"
+                )
+            if (
+                ctx.streaming_plan is not None
+                and not ctx.streaming_detached
+                and not ctx.streaming_plan.is_complete()
+            ):
+                ctx.plan_steps_started_before_complete += 1
+            plan_complete, plan_incomplete = self._plan_prompt_state(ctx)
+            plan_count = "?" if not plan_complete or plan_incomplete else str(len(ctx.plan))
             logger.info(
-                "Step %d/%d | plan step %d/%d: %s",
+                "Step %d/%d | plan step %d/%s: %s",
                 step,
                 max_steps,
                 ctx.plan_index + 1,
-                len(ctx.plan),
+                plan_count,
                 ctx.plan[ctx.plan_index],
             )
             self._emit(
@@ -1082,6 +1638,17 @@ class Agent:
     def _observe(self, ctx: _RunContext) -> ScreenState | RunResult | None:
         """Read the screen. Returns None to retry, or a RunResult to stop."""
         try:
+            now = time.monotonic()
+            if (
+                ctx.settle_raw_dump is not None
+                and now - ctx.settle_raw_at <= 1.0
+            ):
+                raw = ctx.settle_raw_dump
+                ctx.settle_raw_dump = None
+                ctx.settle_raw_at = 0.0
+                return self._tracker.update(raw)
+            ctx.settle_raw_dump = None
+            ctx.settle_raw_at = 0.0
             return self._tracker.update(self._device.dump_ui())
         except (DeviceError, ScreenError) as exc:
             failure = self._fail_or_retry(ctx, "Could not read the screen", exc)
@@ -1094,6 +1661,9 @@ class Agent:
         self, ctx: _RunContext, screen: ScreenState, step: int
     ) -> Action | RunResult | None:
         """Ask the model for the next action. Returns None to retry, or a RunResult to stop."""
+        plan_error = self._sync_streaming_plan(ctx)
+        if plan_error is not None:
+            return RunResult(RunStatus.FAILED, step, f"Model error while planning: {plan_error}")
         screenshot: Screenshot | None = None
         reason: str | None = None
         if self._vision_can_capture(ctx):
@@ -1117,6 +1687,7 @@ class Agent:
         just_confirmed = ctx.just_confirmed
         ctx.just_confirmed = False
         while True:
+            plan_complete, plan_incomplete = self._plan_prompt_state(ctx)
             user_prompt = build_agent_user_prompt(
                 ctx.goal,
                 ctx.plan,
@@ -1125,6 +1696,8 @@ class Agent:
                 self._tracker.full_tree_text() if screenshot else screen.prompt_text,
                 just_confirmed=just_confirmed,
                 success_criteria=ctx.success_criteria,
+                plan_complete=plan_complete,
+                plan_incomplete=plan_incomplete,
             )
             just_confirmed = False
             started = time.perf_counter()
@@ -1138,7 +1711,7 @@ class Agent:
                 )
             except ModelImageUnsupportedError:
                 self._vision_enabled = False
-                self._agent_prompt = build_agent_prompt(self._settings.stuck_threshold)
+                self._refresh_agent_prompt()
                 logger.warning(
                     "The API rejected screenshot input; disabling vision for the rest of this run."
                 )
@@ -1149,6 +1722,11 @@ class Agent:
                     logger.error("Model error: %s", exc)
                     return RunResult(RunStatus.FAILED, 0, f"Model error: {exc}")
                 return self._fail_or_retry(ctx, "The model call failed", exc)
+            plan_error = self._sync_streaming_plan(ctx)
+            if plan_error is not None:
+                return RunResult(
+                    RunStatus.FAILED, step, f"Model error while planning: {plan_error}"
+                )
             if image_call:
                 self._record_sent_screenshot(ctx, screenshot, time.perf_counter() - started)
                 screenshot = None
@@ -1185,6 +1763,14 @@ class Agent:
                 ctx.history.append(f"{len(ctx.history) + 1}. {note}.")
                 return None
             ctx.history.append(f"{len(ctx.history) + 1}. screenshot supplied for this step.")
+
+    @staticmethod
+    def _plan_prompt_state(ctx: _RunContext) -> tuple[bool, bool]:
+        if ctx.streaming_plan is None or ctx.streaming_detached:
+            return True, False
+        if ctx.plan_incomplete:
+            return False, True
+        return ctx.streaming_plan.is_complete(), False
 
     def _handle(
         self, ctx: _RunContext, action: Action, screen: ScreenState, step: int
@@ -1405,19 +1991,85 @@ class Agent:
                 return RunResult(failure.status, step, failure.message)
 
         if action.name != "click":
-            self._cooperative_sleep(
-                self._settings.stabilize_delay * _DELAY_MULTIPLIERS.get(action.name, 1.0)
-            )
+            self._settle_after_action(ctx, action)
         return None
+
+    def _settle_after_action(
+        self, ctx: _RunContext, action: Action
+    ) -> SettlingResult:
+        """Apply fixed or adaptive settling after a successful action."""
+        fixed_wait = self._settings.stabilize_delay * _DELAY_MULTIPLIERS.get(action.name, 1.0)
+        if self._settings.settle_mode == "fixed" or ctx.settle_adaptive_disabled:
+            started = time.perf_counter()
+            self._cooperative_sleep(fixed_wait)
+            result = SettlingResult(None, max(0.0, time.perf_counter() - started), 0, True, False)
+        else:
+            backend = getattr(self._device, "backend", "uiautomator2")
+            result = settle_adaptive(
+                action.name,
+                self._settings,
+                self._device.dump_ui,
+                backend=backend,
+                ignored_packages=self._settings.ignored_packages,
+                sleep=self._cooperative_sleep,
+                should_stop=ctx.should_stop,
+            )
+            if result.slow_read_disabled and not ctx.settle_slow_warning_logged:
+                ctx.settle_adaptive_disabled = True
+                logger.info(
+                    "Adaptive settle disabled for this run: screen reads are slow (plain ADB)"
+                )
+                ctx.settle_slow_warning_logged = True
+
+        ctx.settle_action_count += 1
+        ctx.settle_seconds += result.seconds
+        ctx.settle_fixed_estimate += fixed_wait
+        ctx.settle_last = result
+        if result.settled:
+            ctx.settle_early_count += 1
+            ctx.settle_max_streak = 0
+        elif result.max_reached:
+            ctx.settle_max_count += 1
+            ctx.settle_max_streak += 1
+            logger.info(
+                "Screen did not settle within %.1fs (still changing); continuing",
+                self._settings.settle_max_seconds
+                * _SETTLE_MAX_MULTIPLIERS.get(action.name, 1.0),
+            )
+            if ctx.settle_max_streak == 3:
+                logger.warning(
+                    "Screen did not settle 3 steps in a row; consider lowering "
+                    "SETTLE_MAX_SECONDS or use SETTLE_MODE=fixed"
+                )
+
+        if result.raw_dump is not None:
+            ctx.settle_raw_dump = result.raw_dump
+            ctx.settle_raw_at = time.monotonic()
+
+        mode = "adaptive" if self._settings.settle_mode == "adaptive" else "fixed"
+        if mode == "adaptive":
+            status = "settled" if result.settled else "max reached"
+            logger.info(
+                "Timing: settle %.2fs (adaptive, %d reads, %s)",
+                result.seconds,
+                result.reads,
+                status,
+            )
+        return result
 
     def _observe_after_click(
         self, ctx: _RunContext, action: Action
     ) -> ScreenState | None:
         """Wait for the click to settle and read the resulting UI once."""
-        self._cooperative_sleep(
-            self._settings.stabilize_delay
-            * _DELAY_MULTIPLIERS.get(action.name, 1.0)
-        )
+        settle = self._settle_after_action(ctx, action)
+        if self._settings.settle_mode == "adaptive" and settle is not None and settle.raw_dump is not None:
+            ctx.settle_raw_dump = None
+            ctx.settle_raw_at = 0.0
+            try:
+                return self._tracker.update(settle.raw_dump)
+            except (DeviceError, ScreenError) as exc:
+                logger.warning("Could not verify the screen after click: %s", exc)
+                return None
         try:
             return self._tracker.update(self._device.dump_ui())
         except (DeviceError, ScreenError) as exc:
@@ -1428,7 +2080,84 @@ class Agent:
         """Address the current plan step; verify when it was the final step."""
         if ctx.should_stop():
             return RunResult(RunStatus.ABORTED, step, "Stopped by user.")
-        ctx.plan_index += 1
+        next_index = ctx.plan_index + 1
+        stream = ctx.streaming_plan
+        if stream is not None and not ctx.streaming_detached:
+            plan_error = self._sync_streaming_plan(ctx)
+            if plan_error is not None:
+                return RunResult(
+                    RunStatus.FAILED, step, f"Model error while planning: {plan_error}"
+                )
+            if (
+                next_index >= len(ctx.plan)
+                and not stream.is_complete()
+                and not ctx.plan_incomplete
+            ):
+                logger.info("Waiting for plan step %d...", next_index + 1)
+                wait_started = time.perf_counter()
+                deadline = wait_started + self._settings.plan_step_wait_timeout
+                while not ctx.should_stop():
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    if stream.wait_for_step(next_index, min(0.1, remaining)) is not None:
+                        break
+                    _, done, failed = stream.snapshot()
+                    if done or failed is not None:
+                        break
+                waited = time.perf_counter() - wait_started
+                ctx.plan_wait_seconds += waited
+                logger.info("Plan step %d wait finished after %.1fs", next_index + 1, waited)
+                if ctx.should_stop():
+                    return RunResult(RunStatus.ABORTED, step, "Stopped by user.")
+                plan_error = self._sync_streaming_plan(ctx)
+                if plan_error is not None:
+                    return RunResult(
+                        RunStatus.FAILED, step, f"Model error while planning: {plan_error}"
+                    )
+                if (
+                    next_index >= len(ctx.plan)
+                    and not stream.done
+                    and not stream.cancelled
+                ):
+                    ctx.plan_incomplete = True
+                    if not ctx.plan_failure_logged:
+                        logger.warning(
+                            "Timed out waiting for plan step %d; continuing with the goal.",
+                            next_index + 1,
+                        )
+                        ctx.plan_failure_logged = True
+                    stream.cancel()
+                    self._stop_streaming_worker(ctx, cancel=False)
+                    plan_error = self._sync_streaming_plan(ctx)
+                    if plan_error is not None:
+                        return RunResult(
+                            RunStatus.FAILED,
+                            step,
+                            f"Model error while planning: {plan_error}",
+                        )
+
+            if next_index < len(ctx.plan):
+                ctx.plan_index = next_index
+                logger.info(
+                    "Plan step done. Next: %d/%s %s",
+                    ctx.plan_index + 1,
+                    "?" if ctx.plan_incomplete else len(ctx.plan),
+                    ctx.plan[ctx.plan_index],
+                )
+                return None
+
+            if ctx.plan_incomplete:
+                if not ctx.fallback_goal_added:
+                    ctx.plan.append(ctx.goal)
+                    ctx.fallback_goal_added = True
+                    ctx.plan_index = next_index
+                    logger.info("Known plan steps are exhausted; continuing with the original goal.")
+                else:
+                    ctx.plan_index = len(ctx.plan) - 1
+                return None
+
+        ctx.plan_index = next_index
         if ctx.plan_index >= len(ctx.plan):
             logger.info("[EXECUTOR] Remaining plan completed.")
             logger.info("[VERIFIER] Plan exhaustion reached; verifying the original goal.")
@@ -1466,17 +2195,23 @@ class Agent:
         self, ctx: _RunContext, screen: ScreenState, step: int
     ) -> Action | RunResult | None:
         """Ask once, with a screenshot, whether a proposed completion is actually visible."""
+        plan_error = self._sync_streaming_plan(ctx)
+        if plan_error is not None:
+            return RunResult(RunStatus.FAILED, step, f"Model error while planning: {plan_error}")
         ctx.done_verification_attempted = True
         screenshot = self._capture_screenshot(ctx, "verify_done", step)
         if screenshot is None:
             return None
         ctx.history.append(f"{len(ctx.history) + 1}. verifying the reported completion.")
+        plan_complete, plan_incomplete = self._plan_prompt_state(ctx)
         prompt = build_agent_user_prompt(
             ctx.goal,
             ctx.plan,
             ctx.plan_index,
             ctx.history[-HISTORY_WINDOW:],
             self._tracker.full_tree_text(),
+            plan_complete=plan_complete,
+            plan_incomplete=plan_incomplete,
         ) + (
             "\nThe model just reported done. Inspect the screenshot and full UI tree. "
             "Return done only if the goal is visibly complete; otherwise return the next "
@@ -1495,6 +2230,8 @@ class Agent:
                         ctx.plan_index,
                         ctx.history[-HISTORY_WINDOW:],
                         screen.prompt_text,
+                        plan_complete=plan_complete,
+                        plan_incomplete=plan_incomplete,
                     ) + "\nThe model just reported done. Is the goal visibly complete? "
                     "Return done only if it is; otherwise return the next safe action.",
                     model=self._settings.vision_model if image_call else self._settings.agent_model,
@@ -1502,7 +2239,7 @@ class Agent:
                 )
             except ModelImageUnsupportedError:
                 self._vision_enabled = False
-                self._agent_prompt = build_agent_prompt(self._settings.stuck_threshold)
+                self._refresh_agent_prompt()
                 logger.warning(
                     "The API rejected screenshot input; disabling vision for the rest of this run."
                 )

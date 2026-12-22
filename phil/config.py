@@ -14,7 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None  # type: ignore[assignment]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -53,7 +56,15 @@ class Settings:
     max_plan_steps: int = 20
     max_replan_attempts: int = 3
     max_verification_attempts: int = 3
+    plan_streaming: bool = True
+    plan_step_wait_timeout: float = 30.0
+    plan_prefetch_screen: bool = True
     stabilize_delay: float = 1.0
+    settle_mode: str = "fixed"
+    settle_min_seconds: float = 0.2
+    settle_poll_seconds: float = 0.15
+    settle_max_seconds: float = 3.0
+    settle_stable_reads: int = 2
     shortcuts_dir: str = "shortcuts"
     shortcut_overlap: float = 0.75
     confirm_risky: bool = True
@@ -89,6 +100,17 @@ class Settings:
     telegram_notify_on_start: bool = True
     telegram_allow_screenshot: bool = False
     telegram_allow_unconfirmed: bool = False
+    phil_live_mode: bool = False
+    live_model_name: str = "gpt-live-1.2"
+    live_max_minutes: float = 15.0
+    live_max_actions: int = 100
+    live_video_width: int | None = None
+    live_video_height: int | None = None
+    live_video_max_size: int = 1280
+    live_fps: int = 10
+    live_settle_seconds: float = 0.4
+    live_action_wait_seconds: float = 2.0
+    live_rate_per_minute_usd: float = 0.07
 
     @property
     def planner_model(self) -> str:
@@ -160,6 +182,19 @@ def _read_packages(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _read_optional_int(name: str, *, minimum: int, maximum: int) -> int | None:
+    raw = _read(name)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number (got {raw!r}).") from None
+    if value < minimum or value > maximum:
+        raise ConfigError(f"{name} must be between {minimum} and {maximum} (got {value}).")
+    return value
+
+
 def load_settings(
     *,
     require_api_key: bool = True,
@@ -173,6 +208,8 @@ def load_settings(
     Raises:
         ConfigError: if a value is missing or invalid.
     """
+    if load_dotenv is None:
+        raise ConfigError("python-dotenv is required to load Phil settings.")
     load_dotenv(PROJECT_ROOT / ".env")
     load_dotenv()
 
@@ -204,6 +241,9 @@ def load_settings(
     time_format = (_read("TIME_FORMAT") or "24").lower()
     if time_format not in {"24", "12"}:
         raise ConfigError("TIME_FORMAT must be 24 or 12.")
+    settle_mode = (_read("SETTLE_MODE") or "fixed").lower()
+    if settle_mode not in {"fixed", "adaptive"}:
+        raise ConfigError("SETTLE_MODE must be fixed or adaptive.")
     read_telegram_settings = require_telegram or include_telegram_settings
     telegram_progress = "steps"
     telegram_state_file = ".phil/telegram.json"
@@ -214,6 +254,11 @@ def load_settings(
         telegram_state_file = _read("TELEGRAM_STATE_FILE") or ".phil/telegram.json"
         if not telegram_state_file.strip():
             raise ConfigError("TELEGRAM_STATE_FILE must not be empty.")
+
+    live_video_width = _read_optional_int("LIVE_VIDEO_WIDTH", minimum=160, maximum=7680)
+    live_video_height = _read_optional_int("LIVE_VIDEO_HEIGHT", minimum=160, maximum=7680)
+    if (live_video_width is None) != (live_video_height is None):
+        raise ConfigError("LIVE_VIDEO_WIDTH and LIVE_VIDEO_HEIGHT must both be blank or both be set.")
 
     return Settings(
         api_key=api_key,
@@ -239,7 +284,25 @@ def load_settings(
         max_verification_attempts=_read_number(
             "MAX_VERIFICATION_ATTEMPTS", 3, int, minimum=1, maximum=20
         ),
+        plan_streaming=_read_bool("PLAN_STREAMING", True),
+        plan_step_wait_timeout=_read_number(
+            "PLAN_STEP_WAIT_TIMEOUT", 30.0, float, minimum=1.0, maximum=300.0
+        ),
+        plan_prefetch_screen=_read_bool("PLAN_PREFETCH_SCREEN", True),
         stabilize_delay=_read_number("STABILIZE_DELAY", 1.0, float, minimum=0.0, maximum=10.0),
+        settle_mode=settle_mode,
+        settle_min_seconds=_read_number(
+            "SETTLE_MIN_SECONDS", 0.2, float, minimum=0.0, maximum=5.0
+        ),
+        settle_poll_seconds=_read_number(
+            "SETTLE_POLL_SECONDS", 0.15, float, minimum=0.05, maximum=2.0
+        ),
+        settle_max_seconds=_read_number(
+            "SETTLE_MAX_SECONDS", 3.0, float, minimum=0.5, maximum=30.0
+        ),
+        settle_stable_reads=_read_number(
+            "SETTLE_STABLE_READS", 2, int, minimum=2, maximum=5
+        ),
         shortcuts_dir=_read("SHORTCUTS_DIR") or "shortcuts",
         shortcut_overlap=_read_number(
             "SHORTCUT_OVERLAP", 0.75, float, minimum=0.0, maximum=1.0
@@ -310,5 +373,22 @@ def load_settings(
         ),
         telegram_allow_unconfirmed=(
             _read_bool("TELEGRAM_ALLOW_UNCONFIRMED", False) if read_telegram_settings else False
+        ),
+        phil_live_mode=_read_bool("PHIL_LIVE_MODE", False),
+        live_model_name=_read("LIVE_MODEL_NAME") or "gpt-live-1.2",
+        live_max_minutes=_read_number("LIVE_MAX_MINUTES", 15.0, float, minimum=0.1, maximum=1440.0),
+        live_max_actions=_read_number("LIVE_MAX_ACTIONS", 100, int, minimum=1, maximum=10000),
+        live_video_width=live_video_width,
+        live_video_height=live_video_height,
+        live_video_max_size=_read_number("LIVE_VIDEO_MAX_SIZE", 1280, int, minimum=160, maximum=7680),
+        live_fps=_read_number("LIVE_FPS", 10, int, minimum=1, maximum=30),
+        live_settle_seconds=_read_number(
+            "LIVE_SETTLE_SECONDS", 0.4, float, minimum=0.0, maximum=10.0
+        ),
+        live_action_wait_seconds=_read_number(
+            "LIVE_ACTION_WAIT_SECONDS", 2.0, float, minimum=0.0, maximum=30.0
+        ),
+        live_rate_per_minute_usd=_read_number(
+            "LIVE_RATE_PER_MINUTE_USD", 0.07, float, minimum=0.0, maximum=100.0
         ),
     )

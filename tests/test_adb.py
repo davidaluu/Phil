@@ -69,6 +69,16 @@ def test_connect_selects_only_phone_and_reports_backend(fake_adb):
     assert device.serial == "ABC123" and device.backend == "adb"
 
 
+def test_device_display_size_reuses_uiautomator2_window_size(fake_adb):
+    class FakeU2:
+        def window_size(self):
+            return (720, 1640)
+
+    device = connected(fake_adb[0])
+    device._u2 = FakeU2()
+    assert device.display_size() == (720, 1640)
+
+
 def test_dump_ui_extracts_clean_xml_that_the_tracker_can_read(fake_adb):
     xml = connected(fake_adb[0]).dump_ui()
     assert xml.startswith("<?xml") and xml.endswith("</hierarchy>")

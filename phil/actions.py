@@ -36,6 +36,10 @@ DEVICE_ACTIONS = (
     | frozenset({"scroll_forward", "scroll_backward", "launch_app", "wait", "tap_xy"})
 )
 VALID_ACTIONS = DEVICE_ACTIONS | CONTROL_ACTIONS
+LIVE_ACTIONS = frozenset({
+    "tap_xy", "long_press_xy", "swipe_xy", "type", "enter", "back", "home",
+    "recents", "launch_app", "wait", "done", "stuck",
+})
 
 _SWIPE_MS = 400
 _DISMISS_SWIPE_MS = 250
@@ -93,17 +97,23 @@ class Action:
     summary: str = ""
     reason: str = ""
     plan_step_done: bool = False
+    x1: float | None = None
+    y1: float | None = None
+    x2: float | None = None
+    y2: float | None = None
+    duration_ms: int | None = None
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> Action:
+    def from_payload(cls, payload: Mapping[str, Any], *, live_mode: bool = False) -> Action:
         """Validate a decoded JSON reply and turn it into an ``Action``.
 
         Raises:
             ActionError: if the action is unknown or required fields are missing.
         """
         name = str(payload.get("action", "")).strip().lower()
-        if name not in VALID_ACTIONS:
-            raise ActionError(f"Unknown action '{name}'. Valid actions: {sorted(VALID_ACTIONS)}.")
+        allowed = LIVE_ACTIONS if live_mode else VALID_ACTIONS
+        if name not in allowed:
+            raise ActionError(f"Unknown action '{name}'. Valid actions: {sorted(allowed)}.")
 
         raw_target = payload.get("target")
         target: str | None
@@ -120,7 +130,7 @@ class Action:
 
         text = _as_optional_str(payload, "text")
         package = _as_optional_str(payload, "package")
-        if name in TARGET_REQUIRED and target is None:
+        if name in TARGET_REQUIRED and target is None and not live_mode:
             raise ActionError(f"Action '{name}' needs a 'target'.")
         if name == "type" and text is None:
             raise ActionError("Action 'type' needs a 'text' value.")
@@ -132,6 +142,21 @@ class Action:
             y = _as_float(payload, "y")
             if x is None or y is None:
                 raise ActionError("Action 'tap_xy' needs numeric 'x' and 'y' coordinates.")
+        x1 = y1 = x2 = y2 = None
+        duration_ms = None
+        if name in {"long_press_xy", "swipe_xy"}:
+            x1 = _as_float(payload, "x1")
+            y1 = _as_float(payload, "y1")
+            if x1 is None or y1 is None:
+                raise ActionError(f"Action '{name}' needs numeric 'x1' and 'y1' coordinates.")
+            if name == "swipe_xy":
+                x2 = _as_float(payload, "x2")
+                y2 = _as_float(payload, "y2")
+                if x2 is None or y2 is None:
+                    raise ActionError("Action 'swipe_xy' needs numeric 'x2' and 'y2' coordinates.")
+            duration_ms = int(payload.get("duration_ms", 800 if name == "long_press_xy" else 400))
+            if duration_ms < 1 or duration_ms > 60000:
+                raise ActionError("'duration_ms' must be between 1 and 60000.")
 
         plan_done = payload.get("planStepDone", payload.get("plan_step_done"))
         return cls(
@@ -146,12 +171,17 @@ class Action:
             summary=str(payload.get("summary") or payload.get("message") or "").strip(),
             reason=str(payload.get("reason") or "").strip(),
             plan_step_done=_as_bool(plan_done),
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            duration_ms=duration_ms,
         )
 
     def as_dict(self) -> dict[str, Any]:
         """The action's meaningful fields, used for history and repeat detection."""
         data: dict[str, Any] = {"action": self.name}
-        for key in ("target", "text", "package", "amount", "value", "x", "y"):
+        for key in ("target", "text", "package", "amount", "value", "x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
             value = getattr(self, key)
             if value is not None:
                 data[key] = value

@@ -9,7 +9,9 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from threading import Event
 from typing import Any
 
 import openai
@@ -36,6 +38,20 @@ class ModelResponseError(ModelError):
 
 class ModelImageUnsupportedError(ModelError):
     """The API rejected an image request; the caller can retry with text only."""
+
+
+class PlanStreamingUnsupportedError(ModelError):
+    """The provider does not support a usable streaming planner response."""
+
+
+@dataclass(frozen=True)
+class ModelStreamResult:
+    """A completed or cancelled text stream and its reported token usage."""
+
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cancelled: bool = False
 
 
 def _extract_json_object(text: str) -> str | None:
@@ -108,6 +124,7 @@ class ModelClient:
         *,
         model: str | None = None,
         images: Sequence[bytes] | None = None,
+        max_completion_tokens: int | None = None,
     ) -> str:
         """Send one chat request and return the reply text.
 
@@ -128,17 +145,11 @@ class ModelClient:
                 }
                 for image in images
             )
-        request: dict[str, Any] = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-        }
-        if self._settings.json_mode:
-            request["response_format"] = {"type": "json_object"}
-        if self._settings.temperature is not None:
-            request["temperature"] = self._settings.temperature
+        request = self._request_payload(
+            system_prompt, user_content, model_name=model_name
+        )
+        if max_completion_tokens is not None:
+            request["max_completion_tokens"] = max_completion_tokens
 
         logger.debug("Calling model %s", model_name)
         self.last_usage = {"input_tokens": 0, "output_tokens": 0}
@@ -164,6 +175,114 @@ class ModelClient:
         logger.debug("Model reply: %s", content[:_DEBUG_REPLY_CHARS])
         return content
 
+    def stream_complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        model: str | None = None,
+        on_content: Callable[[str], None],
+        cancelled: Event,
+        set_stream_closer: Callable[[Callable[[], None]], None],
+    ) -> ModelStreamResult:
+        """Stream text from the same chat-completions request used by ``complete``."""
+        model_name = model or self._settings.model_name
+        request = self._request_payload(
+            system_prompt, user_prompt, model_name=model_name
+        )
+        request["stream"] = True
+        collected: list[str] = []
+        token_usage = {"input_tokens": 0, "output_tokens": 0}
+        emitted_content = False
+        include_usage = True
+
+        while True:
+            stream: Any | None = None
+            try:
+                options = {"include_usage": True} if include_usage else None
+                if options is not None:
+                    stream = self._client.chat.completions.create(
+                        **request, stream_options=options
+                    )
+                else:
+                    stream = self._client.chat.completions.create(**request)
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    set_stream_closer(close)
+                try:
+                    iterator = iter(stream)
+                except TypeError as exc:
+                    raise PlanStreamingUnsupportedError(
+                        "The model endpoint did not return a usable streaming response."
+                    ) from exc
+
+                for chunk in iterator:
+                    if cancelled.is_set():
+                        break
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        token_usage = {
+                            "input_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                            "output_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                        }
+                    choices = getattr(chunk, "choices", None)
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    content = getattr(delta, "content", None)
+                    if isinstance(content, str) and content:
+                        emitted_content = True
+                        collected.append(content)
+                        on_content(content)
+
+                if cancelled.is_set():
+                    return ModelStreamResult(
+                        "".join(collected),
+                        token_usage["input_tokens"],
+                        token_usage["output_tokens"],
+                        cancelled=True,
+                    )
+                text = "".join(collected)
+                if not text.strip():
+                    raise PlanStreamingUnsupportedError(
+                        "The model endpoint returned no content in its streaming response."
+                    )
+                return ModelStreamResult(
+                    text,
+                    token_usage["input_tokens"],
+                    token_usage["output_tokens"],
+                )
+            except openai.OpenAIError as exc:
+                if cancelled.is_set():
+                    return ModelStreamResult("".join(collected), cancelled=True)
+                if include_usage and not emitted_content and self._stream_options_unsupported(exc):
+                    include_usage = False
+                    collected.clear()
+                    token_usage = {"input_tokens": 0, "output_tokens": 0}
+                    continue
+                if self._streaming_unsupported(exc):
+                    raise PlanStreamingUnsupportedError(
+                        "The model endpoint does not support streaming planner requests."
+                    ) from exc
+                raise self._translate(exc, model_name) from exc
+            except TypeError as exc:
+                if cancelled.is_set():
+                    return ModelStreamResult("".join(collected), cancelled=True)
+                if include_usage and not emitted_content and "stream_options" in str(exc):
+                    include_usage = False
+                    continue
+                raise PlanStreamingUnsupportedError(
+                    "The model client does not support streaming planner requests."
+                ) from exc
+            finally:
+                if stream is not None:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception as exc:
+                            logger.debug("Closing model stream failed: %s", exc)
+
     def complete_json(
         self,
         system_prompt: str,
@@ -175,6 +294,35 @@ class ModelClient:
         """Like ``complete`` but decodes the reply as a JSON object."""
         return parse_json_object(
             self.complete(system_prompt, user_prompt, model=model, images=images)
+        )
+
+    def _request_payload(
+        self, system_prompt: str, user_content: str | list[dict[str, Any]], *, model_name: str
+    ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if self._settings.json_mode:
+            request["response_format"] = {"type": "json_object"}
+        if self._settings.temperature is not None:
+            request["temperature"] = self._settings.temperature
+        return request
+
+    @staticmethod
+    def _stream_options_unsupported(exc: openai.OpenAIError) -> bool:
+        message = str(exc).lower()
+        return "stream_options" in message or "include_usage" in message
+
+    @staticmethod
+    def _streaming_unsupported(exc: openai.OpenAIError) -> bool:
+        message = str(exc).lower()
+        return "stream" in message and any(
+            term in message
+            for term in ("unsupported", "not support", "unrecognized", "unknown parameter")
         )
 
     @staticmethod

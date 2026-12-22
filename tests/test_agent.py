@@ -2,12 +2,20 @@
 # Copyright (c) 2026 David Aluu
 import io
 
+from threading import Event
+
 import pytest
 from PIL import Image
 
-from phil.agent import Agent, RunStatus
+from phil.agent import Agent, RunStatus, settle_adaptive
 from phil.config import Settings
-from phil.model import ModelError, ModelImageUnsupportedError
+from phil.adb import DeviceError
+from phil.model import (
+    ModelError,
+    ModelImageUnsupportedError,
+    ModelStreamResult,
+    PlanStreamingUnsupportedError,
+)
 from tests.helpers import APP, FakeDevice, FakeModel, hierarchy, node, sample_screen
 
 SEND = f"{APP}:id/send"
@@ -405,3 +413,293 @@ def test_tap_xy_uses_reason_and_plan_text_for_risky_confirmation():
     assert result.status is RunStatus.ABORTED
     assert asked and "send" in asked[0].lower()
     assert device.taps == []
+
+
+def test_streaming_starts_agent_before_remaining_plan_arrives(tmp_path):
+    class StreamingModel(FakeModel):
+        def __init__(self):
+            super().__init__(
+                [
+                    {"action": "wait", "planStepDone": True},
+                    {"action": "done", "summary": "ok"},
+                    {
+                        "status": "satisfied",
+                        "evidence": ["The task is done"],
+                        "remaining_requirements": [],
+                        "reason": "Verified",
+                    },
+                ]
+            )
+            self.first_decision = Event()
+
+        def complete_json(self, system_prompt, user_prompt, *, model=None, images=None):
+            payload = super().complete_json(
+                system_prompt, user_prompt, model=model, images=images
+            )
+            if "Current Step (" in user_prompt:
+                self.first_decision.set()
+            return payload
+
+        def stream_complete(
+            self,
+            system_prompt,
+            user_prompt,
+            *,
+            model=None,
+            on_content,
+            cancelled,
+            set_stream_closer,
+        ):
+            first = '{"plan":["Open the app"'
+            rest = ',"Tap the result"],"success_criteria":["The task is done"]}'
+            on_content(first)
+            assert self.first_decision.wait(2)
+            on_content(rest)
+            return ModelStreamResult(first + rest, 10, 4)
+
+    model = StreamingModel()
+    events = []
+    agent = Agent(
+        FakeDevice(),
+        model,
+        Settings(
+            api_key="k",
+            confirm_risky=False,
+            plan_prefetch_screen=False,
+            records_dir=str(tmp_path / "records"),
+        ),
+        sleep=lambda _seconds: None,
+    )
+
+    result = agent.run("complete the task", event_hook=events.append)
+
+    assert result.success
+    assert "Plan so far (more steps are still being generated):" in model.prompts[0]
+    assert "Current Step (1/?)" in model.prompts[0]
+    assert "Current Step (2/2)" in model.prompts[1]
+    assert [event["step"] for event in events if event["event"] == "plan_step_added"] == [
+        "Open the app",
+        "Tap the result",
+    ]
+    assert agent.last_plan_metrics is not None
+    assert agent.last_plan_metrics.steps_started_before_complete >= 1
+
+
+def test_failed_partial_stream_continues_using_goal_and_saves_received_plan(tmp_path):
+    class PartialFailureModel(FakeModel):
+        def __init__(self):
+            super().__init__(
+                [
+                    {"action": "wait", "planStepDone": True},
+                    {"action": "done", "summary": "ok"},
+                    {
+                        "status": "satisfied",
+                        "evidence": ["The goal is done"],
+                        "remaining_requirements": [],
+                        "reason": "Verified",
+                    },
+                ]
+            )
+
+        def stream_complete(
+            self,
+            system_prompt,
+            user_prompt,
+            *,
+            model=None,
+            on_content,
+            cancelled,
+            set_stream_closer,
+        ):
+            on_content('{"plan":["Known step"')
+            raise PlanStreamingUnsupportedError("stream ended early")
+
+    model = PartialFailureModel()
+    agent = Agent(
+        FakeDevice(),
+        model,
+        Settings(
+            api_key="k",
+            confirm_risky=False,
+            plan_prefetch_screen=False,
+            records_dir=str(tmp_path / "records"),
+        ),
+        sleep=lambda _seconds: None,
+    )
+
+    result = agent.run("finish the goal")
+
+    assert result.success
+    assert "Plan (incomplete):" in model.prompts[1]
+    assert "Current Step (2/?)" in model.prompts[1]
+    assert agent.last_run is not None
+    assert agent.last_run.plan == ["Known step"]
+
+
+def test_streaming_failure_before_first_step_uses_legacy_planner(tmp_path):
+    class UnsupportedModel(FakeModel):
+        def __init__(self):
+            super().__init__(
+                [
+                    {"plan": ["Legacy plan"], "success_criteria": ["Goal is achieved"]},
+                    {"action": "done"},
+                    {
+                        "status": "satisfied",
+                        "evidence": ["Goal is achieved"],
+                        "remaining_requirements": [],
+                        "reason": "Verified",
+                    },
+                ]
+            )
+
+        def stream_complete(
+            self,
+            system_prompt,
+            user_prompt,
+            *,
+            model=None,
+            on_content,
+            cancelled,
+            set_stream_closer,
+        ):
+            raise PlanStreamingUnsupportedError("streaming is unsupported")
+
+    model = UnsupportedModel()
+    agent = Agent(
+        FakeDevice(),
+        model,
+        Settings(
+            api_key="k",
+            confirm_risky=False,
+            plan_prefetch_screen=False,
+            records_dir=str(tmp_path / "records"),
+        ),
+        sleep=lambda _seconds: None,
+    )
+
+    assert agent.run("finish the goal").success
+    assert "Plan so far" not in model.prompts[0]
+    assert any("Legacy plan" in prompt for prompt in model.prompts)
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_adaptive_settle_reads_two_identical_screens():
+    clock = _FakeClock()
+    settings = Settings(
+        api_key="k",
+        settle_mode="adaptive",
+        settle_min_seconds=0.2,
+        settle_poll_seconds=0.15,
+        settle_max_seconds=3.0,
+        settle_stable_reads=2,
+    )
+    screens = [sample_screen(), sample_screen()]
+
+    result = settle_adaptive(
+        "tap",
+        settings,
+        lambda: screens.pop(0),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+    assert result.settled
+    assert result.reads == 2
+    assert result.raw_dump == sample_screen()
+
+
+def test_adaptive_settle_polls_differences_then_settles():
+    clock = _FakeClock()
+    settings = Settings(
+        api_key="k",
+        settle_mode="adaptive",
+        settle_min_seconds=0.1,
+        settle_poll_seconds=0.1,
+        settle_max_seconds=2.0,
+        settle_stable_reads=2,
+    )
+    screens = [
+        sample_screen(extra="A"),
+        sample_screen(extra="B"),
+        sample_screen(extra="C"),
+        sample_screen(extra="C"),
+    ]
+
+    result = settle_adaptive(
+        "tap",
+        settings,
+        lambda: screens.pop(0),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+    assert result.settled and result.reads == 4
+
+
+def test_adaptive_settle_hits_max_and_failed_reads_never_match():
+    clock = _FakeClock()
+    settings = Settings(
+        api_key="k",
+        settle_mode="adaptive",
+        settle_min_seconds=0.1,
+        settle_poll_seconds=0.1,
+        settle_max_seconds=0.5,
+        settle_stable_reads=2,
+    )
+    count = {"value": 0}
+
+    def failing_reader():
+        count["value"] += 1
+        raise DeviceError("not readable")
+
+    result = settle_adaptive(
+        "tap",
+        settings,
+        failing_reader,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+    assert result.max_reached
+    assert not result.settled
+    assert result.raw_dump is None
+    assert count["value"] >= 1
+
+
+def test_adaptive_settle_plain_adb_reads_once():
+    clock = _FakeClock()
+    settings = Settings(
+        api_key="k",
+        settle_mode="adaptive",
+        settle_min_seconds=0.2,
+        settle_poll_seconds=0.15,
+        settle_max_seconds=3.0,
+    )
+    calls = {"value": 0}
+
+    def reader():
+        calls["value"] += 1
+        return sample_screen()
+
+    result = settle_adaptive(
+        "tap",
+        settings,
+        reader,
+        backend="adb",
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+
+    assert result.slow_read_disabled
+    assert result.reads == 1
+    assert calls["value"] == 1

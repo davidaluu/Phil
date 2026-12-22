@@ -23,7 +23,15 @@ match the settings loader in `phil/config.py`.
 | `MAX_PLAN_STEPS` | `20` | Maximum entries in a plan (1–100) |
 | `MAX_REPLAN_ATTEMPTS` | `3` | Maximum replans per task (0–20) |
 | `MAX_VERIFICATION_ATTEMPTS` | `3` | Maximum completion-verification attempts (1–20) |
+| `PLAN_STREAMING` | `true` | Start the task after the first complete planner step arrives; `false` uses the original wait-for-full-plan behavior |
+| `PLAN_STEP_WAIT_TIMEOUT` | `30` | Maximum seconds to wait for a missing next plan step (1–300) |
+| `PLAN_PREFETCH_SCREEN` | `true` | Read the first screen while the planner generates its first step |
 | `STABILIZE_DELAY` | `1.0` | Base delay after actions, in seconds (0–10) |
+| `SETTLE_MODE` | `fixed` | Fixed preserves the existing delay; adaptive stops after consecutive identical pruned-screen reads |
+| `SETTLE_MIN_SECONDS` | `0.2` | Adaptive minimum wait before the first screen read (0–5) |
+| `SETTLE_POLL_SECONDS` | `0.15` | Pause between adaptive screen reads (0.05–2) |
+| `SETTLE_MAX_SECONDS` | `3.0` | Adaptive hard cap; volatile screens continue after this time (0.5–30) |
+| `SETTLE_STABLE_READS` | `2` | Consecutive identical reads required to count as settled (2–5) |
 | `SHORTCUTS_DIR` | `shortcuts` | Folder for saved shortcut JSON files |
 | `SHORTCUT_OVERLAP` | `0.75` | Minimum matching screen-key fraction to replay a shortcut step (0–1) |
 | `CONFIRM_RISKY` | `true` | Ask before risky actions and model-requested confirmations |
@@ -61,3 +69,14 @@ match the settings loader in `phil/config.py`.
 | `TELEGRAM_NOTIFY_ON_START` | `true` | Send “Phil is online” to paired private chats at startup |
 | `TELEGRAM_ALLOW_SCREENSHOT` | `false` | Allow paired users to request a phone screenshot with `/screenshot` |
 | `TELEGRAM_ALLOW_UNCONFIRMED` | `false` | Permit `CONFIRM_RISKY=false` while Telegram is enabled |
+| `PHIL_LIVE_MODE` | `false` | Switch to GPT-Live video/client-delegation mode; `false` preserves the existing UI-tree pipeline |
+| `LIVE_MODEL_NAME` | `gpt-live-1.2` | GPT-Live model identifier |
+| `LIVE_MAX_MINUTES` | `15` | Hard live-session duration limit (0.1–1440 minutes) |
+| `LIVE_MAX_ACTIONS` | `100` | Maximum delegated actions per live session (1–10000) |
+| `LIVE_VIDEO_WIDTH` | *(blank)* | Optional fixed live stream width; must be set together with `LIVE_VIDEO_HEIGHT` (160–7680) |
+| `LIVE_VIDEO_HEIGHT` | *(blank)* | Optional fixed live stream height; must be set together with `LIVE_VIDEO_WIDTH` (160–7680) |
+| `LIVE_VIDEO_MAX_SIZE` | `1280` | Automatic longest-stream-side limit; never upscales (160–7680) |
+| `LIVE_FPS` | `10` | Fixed capture/frame rate (1–30 FPS) |
+| `LIVE_SETTLE_SECONDS` | `0.4` | Short delay after a live phone action before Phil reports it and GPT-Live examines the new video (0–10 seconds) |
+| `LIVE_ACTION_WAIT_SECONDS` | `2.0` | Seconds to wait for a new transcript action after a delegation (0–30) |
+| `LIVE_RATE_PER_MINUTE_USD` | `0.07` | Estimated active Live video session rate in dollars per minute; backend usage is separate |

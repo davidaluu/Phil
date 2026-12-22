@@ -183,9 +183,18 @@ def build_planner_prompt() -> str:
     return _with_hints(_PLANNER_PROMPT)
 
 
-def build_agent_prompt(stuck_threshold: int = 4, *, vision: bool = False) -> str:
+def build_agent_prompt(
+    stuck_threshold: int = 4, *, vision: bool = False, plan_streaming: bool = False
+) -> str:
     """System prompt for the per-step decision call."""
     prompt = _AGENT_PROMPT.replace("{stuck_threshold}", str(stuck_threshold))
+    if plan_streaming:
+        prompt += """
+
+STREAMING PLANS:
+- The plan may still be arriving; do not return done just because every step you can currently see is finished, unless the goal itself is clearly achieved.
+- Before the final irreversible step, return confirm; if you cannot tell which step is last because the plan is still arriving, treat any send, pay, buy, post or delete step as final.
+"""
     if vision:
         prompt += """
 
@@ -302,13 +311,24 @@ def build_agent_user_prompt(
     *,
     just_confirmed: bool = False,
     success_criteria: Sequence[str] = (),
+    plan_complete: bool = True,
+    plan_incomplete: bool = False,
 ) -> str:
     """User message for one decision step."""
     plan_context = ""
     if plan:
+        if plan_incomplete:
+            heading = "Plan (incomplete):"
+            step_count = "?"
+        elif not plan_complete:
+            heading = "Plan so far (more steps are still being generated):"
+            step_count = "?"
+        else:
+            heading = "Plan:"
+            step_count = str(len(plan))
         plan_context = (
-            f"\nPlan:\n{format_plan(plan, current)}\n\n"
-            f"Current Step ({current + 1}/{len(plan)}): {plan[current]}"
+            f"\n{heading}\n{format_plan(plan, current)}\n\n"
+            f"Current Step ({current + 1}/{step_count}): {plan[current]}"
         )
     history_text = "\n".join(history) if history else "None yet"
     closing = (

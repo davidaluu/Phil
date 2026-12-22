@@ -2,7 +2,7 @@
 # Copyright (c) 2026 David Aluu
 import pytest
 
-from phil.screen import ScreenError, ScreenTracker, parse_hierarchy
+from phil.screen import ScreenError, ScreenTracker, parse_hierarchy, screen_hash
 from tests.helpers import APP, hierarchy, node, sample_screen
 
 
@@ -47,6 +47,16 @@ def test_class_named_tags_are_supported():
 def test_malformed_xml_raises_screen_error():
     with pytest.raises(ScreenError):
         parse_hierarchy("<hierarchy><node")
+
+
+def test_screen_hash_is_state_free_and_matches_tracker_digest():
+    tracker = ScreenTracker()
+    state = tracker.update(sample_screen())
+    assert screen_hash(sample_screen()) == state.digest
+    assert tracker.export_snapshot()["digest"] == state.digest
+    before = tracker.export_snapshot()
+    screen_hash(sample_screen(extra="Changed"))
+    assert tracker.export_snapshot() == before
 
 
 def test_first_step_sends_full_tree():

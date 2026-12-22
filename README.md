@@ -38,16 +38,18 @@ On Xiaomi, Redmi, and POCO phones, also enable **USB debugging (Security setting
 3. [Requirements and device setup](#requirements)
 4. [Operating Phil](#operating-phil)
 5. [Use Phil from Claude Code, Codex and other agents](#use-phil-from-claude-code-codex-and-other-agents)
-6. [Writing good tasks](#writing-good-tasks)
-7. [Logging and reports](#logging-and-reports)
-8. [Settings](#settings)
-9. [Telegram](#telegram)
-10. [Safety and privacy](#safety-and-privacy)
-11. [Troubleshooting](#troubleshooting)
-12. [Limitations](#limitations-and-differences-from-the-android-app)
-13. [Under the hood](#under-the-hood)
-14. [Development and tests](#development-and-tests)
-15. [License](#license)
+6. [Doctor](#doctor)
+7. [Writing good tasks](#writing-good-tasks)
+8. [Logging and reports](#logging-and-reports)
+9. [Settings](#settings)
+10. [Telegram](#telegram)
+11. [Safety and privacy](#safety-and-privacy)
+12. [Troubleshooting](#troubleshooting)
+13. [Limitations](#limitations-and-differences-from-the-android-app)
+14. [Under the hood](#under-the-hood)
+15. [Development and tests](#development-and-tests)
+16. [License](#license)
+17. [Experimental Live mode](#experimental-live-mode)
 
 ---
 
@@ -155,6 +157,12 @@ element keys remain present. The minimum matching fraction is `SHORTCUT_OVERLAP`
 that step with the stored goal and plan using the normal AI loop. Risky-action confirmations
 still apply during replay.
 
+Adaptive settling is optional. Set `SETTLE_MODE=adaptive` to stop waiting after consecutive
+identical reads of the pruned, rendered screen. `SETTLE_MODE=fixed` (the default) preserves
+the existing `STABILIZE_DELAY` behavior. The adaptive minimum, poll interval, hard maximum,
+and required stable reads are controlled by `SETTLE_MIN_SECONDS`, `SETTLE_POLL_SECONDS`,
+`SETTLE_MAX_SECONDS`, and `SETTLE_STABLE_READS`.
+
 Shortcuts are individual JSON files in `SHORTCUTS_DIR` (default `shortcuts/`), which is
 git-ignored. Each file stores its name, goal, plan, creation time, and action steps with
 screen keys. Phil does not add the device serial or API key, but goals, targets, and typed
@@ -198,6 +206,58 @@ Prompt to give your agent:
 
 ```text
 Install Phil from https://github.com/davidaluu/Phil with uv, register its skill with `phil skill`, check my phone with `phil devices`, and ask before any consequential action.
+```
+
+## Doctor
+
+Run `phil doctor` for a read-only setup check. It checks Python and package
+installation, ADB and connected phones, a pruned screen read, the configured
+screen backend, `.env` and Phil settings, the optional API key and model
+configuration, Telegram state, local storage permissions, the bundled skill,
+and Git ignore rules. It does not tap, type, change settings, or read screen
+text into its output. It never prints API keys, bot tokens, pairing codes, or
+full phone serials or `.env` values. `--deep` starts uiautomator2 and reads one
+screen; the first start may install uiautomator2's helper app on the phone.
+
+```text
+Phil doctor
+
+  ✓ Python 3.12.3.
+  ✓ ADB found (version 1.0.41).
+  ✓ Screen read returned 42 pruned elements in 0.8s.
+  ! Phil is configured to prefer uiautomator2; it was not started because --deep is off.
+      Fix: Run `phil doctor --deep` to test uiautomator2.
+  ! API key is missing or is a placeholder; it is needed for `phil run`, not `phil screen` or `phil act`.
+      Fix: Set API_KEY in `.env` only if you plan to use `phil run`.
+  ...
+
+  No failures, 2 warning(s)
+```
+
+Options: `--serial SERIAL` selects a phone; `--json` prints machine-readable
+output; `--report` prints a pasteable Markdown report; `--deep` tests
+uiautomator2; `--api` makes one model test call and checks Telegram with
+`getMe`; `--strict` makes warnings return a failure exit code. The normal
+doctor run does not contact the model or Telegram.
+
+Exit codes are `0` for no failures, `1` for one or more failures, and also `1`
+for warnings when `--strict` is used. Warnings otherwise still return `0`.
+`--json` has stable top-level fields `phil_version`, `ok`, `summary`, and
+`checks`. The summary fields are `passed`, `warnings`, `failures`, and
+`skipped`. Each check contains `id`, `name`, `status`, `detail`, and `fix`.
+Check IDs, in order, are `python`, `install`, `packages`, `adb`, `devices`,
+`phone_screen`, `backend`, `env`, `settings`, `api_key`, `model_config`,
+`api_call`, `telegram`, `storage`, `skill`, and `git_hygiene`. The `api_call`
+check is skipped unless `--api` is requested. `--report` replaces phone serials
+with aliases, shortens home paths, and includes the line
+“No API keys, tokens or personal data are included.”
+
+```bash
+phil doctor
+phil doctor --serial R58M123ABC --json
+phil doctor --deep
+phil doctor --api --report
+python main.py --doctor --json
 ```
 
 ### Exit codes
@@ -315,10 +375,92 @@ The format and fields are explained in
 
 ---
 
+## Experimental Live mode
+
+Live mode uses OpenAI GPT-Live-1.2 for visual interpretation and client delegation. Phil captures one fixed-size ADB video stream, opens a WebRTC video connection, validates delegated JSON actions, and executes coordinate actions through ADB. It does not read or prune the accessibility/UI tree.
+
+Enable it with one setting:
+
+```dotenv
+PHIL_LIVE_MODE=true
+```
+
+Set `false` (the default) to restore today's normal accessibility-based Phil unchanged. Switching modes requires no code or command change.
+
+Recommended requirements: Python 3.10+, ADB, an Android device, `uv sync`, and an OpenAI API key with GPT-Live access. Live mode is video-led and sends no microphone input: it uses a silent `aiortc.AudioStreamTrack` because GPT-Live currently rejected offers without an audio media section. Incoming model audio is discarded with `MediaBlackhole`.
+
+Phil detects the phone display every Live session, preferably through uiautomator2 and then via `adb -s SERIAL shell wm size`. Override size is preferred over Physical size. It preserves aspect ratio, limits the longest stream side to `LIVE_VIDEO_MAX_SIZE` (default `1280`, never upscale), and rounds both dimensions to even values. The exact dimensions are included in the Live prompt. Leave `LIVE_VIDEO_WIDTH` and `LIVE_VIDEO_HEIGHT` blank for automatic sizing. If both are set, they form a fixed manual override; Phil warns when that ratio differs from the detected phone. Rotation and display-size changes reconfigure capture and tell the model the new stream and real display sizes.
+
+Run it normally:
+
+```bash
+python main.py "open Settings"
+# or: python main.py
+```
+
+Limits and estimates:
+
+- `LIVE_MAX_MINUTES` defaults to `15`
+- `LIVE_MAX_ACTIONS` defaults to `100`
+- `LIVE_SETTLE_SECONDS` defaults to `0.4` and is used instead of the normal UI settle delay
+- `LIVE_ACTION_WAIT_SECONDS` defaults to `2.0` and controls how long Phil waits for the next exact transcript action
+- `LIVE_RATE_PER_MINUTE_USD` defaults to `0.07`
+- The terminal prints elapsed minutes and an estimated live-session cost as it runs.
+- OpenAI documented WebRTC initialization credits 15 seconds toward session duration; the estimate includes that startup time once.
+- Backend model/tool usage is billed separately and is not included.
+
+Risky actions still require confirmation. Live mode uses the action reason and goal for a risk check because it has no UI tree.
+
+Run the tap harness:
+
+```bash
+python tools/live_tap_test.py --phase a
+python tools/live_tap_test.py --phase all
+```
+
+Run the 60-second harmless protocol self-test:
+
+```bash
+python main.py --live-self-test --log-level DEBUG
+```
+
+The Live session sends the typed task as initial `role: "user"` text, waits for
+`session.started`, sends `response.create`, and records received/sent event
+timelines at `DEBUG`. Client delegation events are metadata-only; Phil derives
+the exact action from compatibility payload fields or JSON found in the output
+transcript and rejects it rather than guessing if neither exists. A missing
+action is corrected to GPT-Live up to three times. All data-channel sends stay
+on the aiortc event-loop thread; blocking ADB work runs in a worker thread.
+
+The harness serves a fixed button grid at `http://127.0.0.1:8765`, reverses it through ADB, and saves JSON/Markdown reports under `reports/`.
+
+Privacy: Live video exposes everything visible on the phone, including passwords, notifications, private text, and full app screens. Normal Phil masks and prunes the accessibility tree instead.
+
 ## Settings
 
 Set options in `.env`; real environment variables take precedence. See the
 [complete settings reference](docs/settings.md).
+
+## Streaming plans
+
+With `PLAN_STREAMING=true`, Phil starts acting as soon as the planner has
+finished generating the first complete plan step, while the remaining steps
+continue arriving in the background. This can overlap planning with the first
+screen read and action. If streaming is unsupported or fails before step 1,
+Phil automatically falls back to the normal planner. If it fails after steps
+have arrived, Phil keeps those steps and continues against the original goal.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `PLAN_STREAMING` | `true` | Set to `false` to use the original wait-for-the-full-plan behavior |
+| `PLAN_STEP_WAIT_TIMEOUT` | `30` | Maximum seconds to wait for a missing next step (1–300) |
+| `PLAN_PREFETCH_SCREEN` | `true` | Read the first screen while step 1 is being generated |
+
+The tradeoff is that Phil may begin with step 1 before the rest of the plan
+exists, so a poorly planned task can start slightly worse than with a complete
+plan. Reasoning models may also think before producing their first token; where
+your provider supports it, a lower reasoning-effort setting can reduce that
+initial delay.
 
 ## Telegram
 
@@ -514,7 +656,7 @@ For anything else, run `python main.py --log-level DEBUG` and read the last line
 ## Limitations and differences from the Android app
 
 - **Slower reads.** The original Android service sensed changes instantly. Phil polls: uiautomator2 is fast; plain ADB `uiautomator dump` takes 1–3 seconds per step.
-- **No reactive events.** Phil only knows the screen changed because it looks again after waiting `STABILIZE_DELAY`.
+- **No reactive events.** Phil waits for the screen to settle when adaptive settling is enabled, or uses the fixed `STABILIZE_DELAY` in the default mode.
 - **System UI is hidden by default**, including the notification shade and system dialogs, and animating overlays can be missed.
 - **Keyboard:** typing uses uiautomator2's input method, so the on-screen keyboard is usually not visible. Use the `enter` action to submit. The soft keyboard's action keys (Enter/Search/Go/Done) are kept in the tree when a keyboard is visible.
 - **Taps are coordinate taps.** The Android service tried a virtual click first and fell back to a coordinate gesture; over ADB, Phil always taps the centre of the element (climbing to the nearest clickable ancestor for plain text).

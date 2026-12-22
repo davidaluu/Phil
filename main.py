@@ -23,18 +23,17 @@ import logging
 import sys
 import time
 from collections.abc import Callable, Sequence
-
-from rich.console import Console
+from typing import TYPE_CHECKING
 
 from phil import __author__, __version__
 from phil.adb import Device, DeviceError, list_devices
-from phil.agent import Agent, RunResult, RunStatus
 from phil.config import ConfigError, Settings, load_settings
-from phil.log import setup_logging
-from phil.model import ModelClient
 from phil.report import FRAME_NAMES, select_frame, write_report
 from phil.runs import RunStore
 from phil.shortcuts import Shortcut, ShortcutError, ShortcutStore
+
+if TYPE_CHECKING:
+    from phil.agent import Agent, RunResult
 
 EXIT_OK = 0
 EXIT_TASK_FAILED = 1
@@ -107,6 +106,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report-output", metavar="DIR", help="Folder for generated HTML reports.")
     parser.add_argument("--no-open", action="store_true", help="Do not open the report in a browser.")
     parser.add_argument("--no-banner", action="store_true", help="Skip the startup banner.")
+    parser.add_argument(
+        "--live-self-test",
+        action="store_true",
+        help="Run a harmless 60-second GPT-Live protocol self-test.",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run read-only setup diagnostics (also accepts doctor options).",
+    )
     telegram_commands = parser.add_mutually_exclusive_group()
     telegram_commands.add_argument(
         "--telegram", action="store_true",
@@ -139,6 +148,8 @@ def _apply_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
 
 
 def _print_banner() -> bool:
+    from rich.console import Console
+
     tagline = "Phone Human Interaction Layer"
     if not sys.stdout.isatty():
         print("Phil")
@@ -195,7 +206,10 @@ def _show_devices(settings: Settings) -> int:
         logger.error("%s", exc)
         return EXIT_DEVICE
     if not devices:
-        print("No devices found. Enable USB debugging and connect your phone.")
+        print(
+            "No devices found. Enable USB debugging and connect your phone. "
+            "Run `phil doctor` to check your setup."
+        )
         return EXIT_OK
     print("Connected devices:")
     for serial, state in devices:
@@ -211,6 +225,8 @@ def _run_task(
     should_stop: Callable[[], bool] | None = None,
 ) -> RunResult:
     """Run one task, turning Ctrl+C and unexpected errors into a result instead of a crash."""
+    from phil.agent import RunResult, RunStatus
+
     started = time.perf_counter()
     steps = 0
     success = False
@@ -232,7 +248,25 @@ def _run_task(
         return result
     finally:
         status = "✓ Done in" if success else "Stopped after"
-        print(f"{status} {time.perf_counter() - started:.1f} seconds ({steps} steps)")
+        summary = f"{status} {time.perf_counter() - started:.1f} seconds ({steps} steps)"
+        metrics = agent.last_plan_metrics
+        if metrics is not None:
+            first = (
+                f"{metrics.first_step_seconds:.1f}s"
+                if metrics.first_step_seconds is not None
+                else "n/a"
+            )
+            complete = (
+                f"{metrics.complete_seconds:.1f}s"
+                if metrics.complete_seconds is not None
+                else "n/a"
+            )
+            summary += (
+                f" | plan: first step {first}, complete {complete}, "
+                f"{metrics.steps_started_before_complete} steps started before the plan finished; "
+                f"plan waits: {metrics.wait_seconds:.1f}s"
+            )
+        print(summary)
 
 
 def _show_shortcuts(store: ShortcutStore) -> None:
@@ -524,8 +558,15 @@ def _interactive(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Program entry point. Returns a process exit code."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--doctor" in raw_argv:
+        raw_argv.remove("--doctor")
+        from phil.doctor import main as doctor_main
+
+        return doctor_main(raw_argv)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.telegram and (
         args.task
         or args.run_shortcut
@@ -565,6 +606,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     settings = _apply_overrides(settings, args)
+    from phil.agent import Agent, RunStatus
+    from phil.log import setup_logging
+    from phil.model import ModelClient
+
     forced_telegram_confirmations = (
         args.telegram
         and not settings.confirm_risky
@@ -625,6 +670,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings,
         confirm=_ask_confirmation if settings.confirm_risky else None,
     )
+
+    if args.live_self_test:
+        from phil.live import run_live_self_test
+
+        run_live_self_test(
+            settings,
+            device,
+        )
+        return EXIT_OK
+
+    if settings.phil_live_mode:
+        from phil.live import run_live_session
+
+        if args.telegram:
+            print("Telegram execution in Live mode requires session-aware integration; terminal Live mode is running.")
+        if args.task:
+            run_live_session(
+                settings,
+                device,
+                confirm=_ask_confirmation if settings.confirm_risky else None,
+                goal=" ".join(args.task),
+            )
+            return EXIT_OK
+        if not args.task:
+            try:
+                while True:
+                    task = input("Live task> ").strip()
+                    if task.lower() in _EXIT_WORDS:
+                        return EXIT_OK
+                    if task:
+                        run_live_session(
+                            settings,
+                            device,
+                            confirm=_ask_confirmation if settings.confirm_risky else None,
+                            goal=task,
+                        )
+            except (EOFError, KeyboardInterrupt):
+                return EXIT_OK
 
     if args.telegram:
         from phil.telegram_bot import TelegramRuntime
