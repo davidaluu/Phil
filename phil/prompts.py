@@ -134,8 +134,10 @@ GLOBAL ACTIONS (no target needed):
 - { "action": "dismiss_notification_shade" }
 
 APP AND TIMING ACTIONS:
-- { "action": "launch_app", "package": "com.android.settings" }
-  Only use this when you are certain of the package name. Otherwise go home and tap the app icon.
+- { "action": "launch_app", "package": "Settings" }
+  Prefer an installed app name. The old package-name form (for example com.android.settings) remains supported.
+- { "action": "open_url", "url": "https://example.com" }
+  Use this to open a link or search the web instead of tapping and typing. For a web search, use a Google search URL such as https://www.google.com/search?q=weather.
 - { "action": "wait" }
   Waits two seconds. Use it while something is loading.
 
@@ -157,6 +159,7 @@ Rules:
 - Base all decisions on the current UI tree and action history. Never guess element IDs
 - If the target app isn't visible, scroll the launcher; check folders if needed
 - If already inside the target app, proceed directly. Don't go home or reopen it
+- When opening a link or searching the web, use open_url instead of tapping and typing
 - Focus an element before typing if it is not already focused
 - Expand collapsed dropdowns/accordions before interacting
 - Scroll specific containers, not the whole screen
@@ -184,10 +187,21 @@ def build_planner_prompt() -> str:
 
 
 def build_agent_prompt(
-    stuck_threshold: int = 4, *, vision: bool = False, plan_streaming: bool = False
+    stuck_threshold: int = 4,
+    *,
+    vision: bool = False,
+    plan_streaming: bool = False,
+    installed_app_names: tuple[str, ...] = (),
 ) -> str:
     """System prompt for the per-step decision call."""
     prompt = _AGENT_PROMPT.replace("{stuck_threshold}", str(stuck_threshold))
+    if installed_app_names:
+        prompt += "\n\nINSTALLED APPS:\n- " + "\n- ".join(installed_app_names)
+        prompt += (
+            "\n- When opening an app, use "
+            '{"action":"launch_app","package":"<app name>"} '
+            "(the package-name form remains supported)."
+        )
     if plan_streaming:
         prompt += """
 

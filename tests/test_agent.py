@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 from PIL import Image
 
-from phil.agent import Agent, RunStatus, settle_adaptive
+from phil.agent import Agent, RunStatus, settle_adaptive, tap_xy_fallback_allowed
 from phil.config import Settings
 from phil.adb import DeviceError
 from phil.model import (
@@ -398,6 +398,42 @@ def test_verify_done_asks_once_after_device_action():
     assert model.images[3]
 
 
+def test_tighter_tap_xy_fallback_conditions():
+    allowed, reason = tap_xy_fallback_allowed(
+        vision_enabled=True,
+        tree_element_count=2,
+        vision_min_elements=3,
+        is_launcher=False,
+        normal_click_failed=True,
+        no_tree_match=False,
+    )
+    assert allowed and "failed click" in reason
+    assert not tap_xy_fallback_allowed(
+        vision_enabled=False,
+        tree_element_count=0,
+        vision_min_elements=3,
+        is_launcher=False,
+        normal_click_failed=True,
+        no_tree_match=True,
+    )[0]
+    assert not tap_xy_fallback_allowed(
+        vision_enabled=True,
+        tree_element_count=2,
+        vision_min_elements=3,
+        is_launcher=True,
+        normal_click_failed=True,
+        no_tree_match=True,
+    )[0]
+    assert not tap_xy_fallback_allowed(
+        vision_enabled=True,
+        tree_element_count=2,
+        vision_min_elements=3,
+        is_launcher=False,
+        normal_click_failed=False,
+        no_tree_match=False,
+    )[0]
+
+
 def test_tap_xy_uses_reason_and_plan_text_for_risky_confirmation():
     asked = []
     agent, device, _ = make_agent(
@@ -406,6 +442,8 @@ def test_tap_xy_uses_reason_and_plan_text_for_risky_confirmation():
             {"action": "tap_xy", "x": 20, "y": 30, "reason": "Tap send"},
         ],
         confirm=lambda message: asked.append(message) or False,
+        vision_enabled=True,
+        vision_min_elements=100,
     )
 
     result = agent.run("send a message")

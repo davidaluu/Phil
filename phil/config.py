@@ -25,6 +25,11 @@ _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 _PLACEHOLDER_KEYS = frozenset({"", "your-key-here", "your-api-key-here", "changeme"})
 _DEFAULT_IGNORED_PACKAGES = ("com.android.systemui",)
 _TELEGRAM_TOKEN_RE = re.compile(r"^[0-9]+:[A-Za-z0-9_-]{35}$")
+_DEFAULT_APP_LAUNCH_DENY_PACKAGES = (
+    "com.miui.contentcenter",
+    "com.miui.contentcatcher",
+    "com.miui.hybrid",
+)
 
 Number = TypeVar("Number", int, float)
 
@@ -88,6 +93,15 @@ class Settings:
     vision_max_per_run: int = 3
     vision_verify_done: bool = False
     vision_save_dir: str | None = None
+    # Normal-mode safety settings for app launching and coordinate taps.
+    app_resolver_enabled: bool = True
+    known_apps_file: str = "known_apps.json"
+    app_cache_dir: str = ".phil/app-cache"
+    app_cache_days: int = 7
+    app_launch_deny_packages: tuple[str, ...] = _DEFAULT_APP_LAUNCH_DENY_PACKAGES
+    tap_xy_block_on_launcher: bool = True
+    tap_xy_require_normal_click_fallback: bool = True
+    post_tap_verify: bool = True
     telegram_bot_token: str | None = field(default=None, repr=False)
     telegram_progress: str = "steps"
     telegram_confirm_timeout: float = 120.0
@@ -336,6 +350,19 @@ def load_settings(
         ),
         vision_verify_done=_read_bool("VISION_VERIFY_DONE", False),
         vision_save_dir=_read("VISION_SAVE_DIR"),
+        app_resolver_enabled=_read_bool("APP_RESOLVER_ENABLED", True),
+        known_apps_file=_read("KNOWN_APPS_FILE") or "known_apps.json",
+        app_cache_dir=_read("APP_CACHE_DIR") or ".phil/app-cache",
+        app_cache_days=_read_number("APP_CACHE_DAYS", 7, int, minimum=1, maximum=365),
+        app_launch_deny_packages=_read_packages(
+            "APP_LAUNCH_DENY_PACKAGES",
+            _DEFAULT_APP_LAUNCH_DENY_PACKAGES,
+        ),
+        tap_xy_block_on_launcher=_read_bool("TAP_XY_BLOCK_ON_LAUNCHER", True),
+        tap_xy_require_normal_click_fallback=_read_bool(
+            "TAP_XY_REQUIRE_NORMAL_CLICK_FALLBACK", True
+        ),
+        post_tap_verify=_read_bool("POST_TAP_VERIFY", True),
         telegram_bot_token=telegram_token,
         telegram_progress=telegram_progress,
         telegram_confirm_timeout=(

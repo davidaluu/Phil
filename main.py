@@ -20,8 +20,11 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -86,6 +89,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--list-devices", action="store_true", help="List connected phones and exit."
+    )
+    parser.add_argument(
+        "--list-apps", action="store_true", help="List launchable installed apps and package names."
     )
     shortcut_commands = parser.add_mutually_exclusive_group()
     shortcut_commands.add_argument(
@@ -319,6 +325,141 @@ def _delete_shortcut(
     return True
 
 
+def _find_emulator() -> str | None:
+    configured = os.environ.get("EMULATOR_PATH", "").strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk = os.environ.get(name, "").strip()
+        if sdk:
+            candidates.append(Path(sdk).expanduser() / "emulator" / "emulator")
+    candidates.append(Path.home() / "Library" / "Android" / "sdk" / "emulator" / "emulator")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _list_avds(emulator: str) -> list[str]:
+    try:
+        result = subprocess.run(
+            [emulator, "-list-avds"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    avds: list[str] = []
+    for line in result.stdout.splitlines():
+        name = line.strip()
+        if name and all(character.isalnum() or character in "._-" for character in name):
+            avds.append(name)
+    return list(dict.fromkeys(avds))
+
+
+def _running_emulator(adb_path: str, avd_name: str) -> str | None:
+    try:
+        devices = list_devices(adb_path)
+    except DeviceError:
+        return None
+    for serial, state in devices:
+        if state != "device" or not serial.startswith(("emulator-", "127.0.0.1:")):
+            continue
+        try:
+            result = subprocess.run(
+                [adb_path, "-s", serial, "emu", "avd", "name"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            names = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if names and names[0] == avd_name:
+                return serial
+    return None
+
+
+def _wait_for_emulator(adb_path: str, avd_name: str, serial_hint: str | None = None) -> str | None:
+    print("Booting...")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            devices = list_devices(adb_path, timeout=5)
+        except DeviceError:
+            devices = []
+        candidates = [
+            serial for serial, state in devices
+            if state == "device"
+            and (serial_hint is None or serial == serial_hint)
+        ]
+        for serial in candidates:
+            try:
+                avd_result = subprocess.run(
+                    [adb_path, "-s", serial, "emu", "avd", "name"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            avd_output = (
+                avd_result.stdout.splitlines()[0].strip()
+                if avd_result.returncode == 0 and avd_result.stdout.splitlines()
+                else ""
+            )
+            if avd_output != avd_name:
+                continue
+            try:
+                boot = subprocess.run(
+                    [adb_path, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if boot.returncode == 0 and boot.stdout.strip() == "1":
+                return serial
+        time.sleep(1)
+    return None
+
+
+def _choose_avd(emulator: str) -> str | None:
+    avds = _list_avds(emulator)
+    if not avds:
+        print(
+            "No virtual devices found. Create one in Android Studio's Device Manager, "
+            "then retry 'emulator'."
+        )
+        return None
+    if len(avds) == 1:
+        return avds[0]
+    print("Available virtual devices:")
+    for number, name in enumerate(avds, 1):
+        print(f"  {number}. {name}")
+    try:
+        choice = input("Choose a virtual device> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not choice.isdigit():
+        print("Cancelled virtual device selection.")
+        return None
+    number = int(choice)
+    if number < 1 or number > len(avds):
+        print("Cancelled virtual device selection.")
+        return None
+    return avds[number - 1]
+
+
 def _save_shortcut(agent: Agent, store: ShortcutStore, name: str) -> None:
     run = agent.last_run
     if run is None:
@@ -431,12 +572,78 @@ def _manage_telegram_pairings(
     return EXIT_OK
 
 
+def _switch_to_emulator(agent: Agent, adb_path: str, argument: str) -> bool:
+    emulator = _find_emulator()
+    if emulator is None:
+        print(
+            "Emulator executable not found. Set EMULATOR_PATH in .env, set "
+            "ANDROID_HOME or ANDROID_SDK_ROOT, or install the Android SDK."
+        )
+        return False
+    avds = _list_avds(emulator)
+    if not avds:
+        print(
+            "No virtual devices found. Create one in Android Studio's Device Manager, "
+            "then retry 'emulator'."
+        )
+        return False
+    if argument:
+        if argument not in avds:
+            print(f"Virtual device '{argument}' was not found.")
+            return False
+        avd_name = argument
+    elif len(avds) == 1:
+        avd_name = avds[0]
+    else:
+        avd_name = _choose_avd(emulator)
+        if avd_name is None:
+            return False
+
+    serial = _running_emulator(adb_path, avd_name)
+    if serial is None:
+        log_path = Path.home() / ".phil" / "emulator.log"
+        log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with log_path.open("ab", buffering=0) as log:
+                subprocess.Popen(
+                    [emulator, "-avd", avd_name],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            print(f"Could not start virtual device '{avd_name}': {exc}")
+            return False
+
+    try:
+        serial = serial or _wait_for_emulator(adb_path, avd_name)
+        if serial is None:
+            print(
+                f"Virtual device '{avd_name}' did not finish booting within 180 seconds. "
+                "Check the emulator window or ~/.phil/emulator.log."
+            )
+            return False
+        agent._device.switch_serial(serial)
+    except KeyboardInterrupt:
+        print("\nEmulator boot wait cancelled.")
+        return False
+    except DeviceError as exc:
+        print(f"Could not switch to emulator '{avd_name}': {exc}")
+        return False
+
+    agent._tracker.reset()
+    print(f"Emulator ready: {avd_name}")
+    print(f"Active device: emulator '{avd_name}' ({serial})")
+    return True
+
+
 def _interactive(
     agent: Agent,
     store: ShortcutStore,
     telegram_runtime: object | None = None,
     *,
     skip_revoke_confirmation: bool = False,
+    real_serial: str | None = None,
 ) -> int:
     runtime = telegram_runtime
     interrupted_while_stopping = False
@@ -487,6 +694,31 @@ def _interactive(
             return EXIT_OK
         command, _, argument = task.partition(" ")
         argument = argument.strip()
+        if command.lower() == "emulator":
+            _switch_to_emulator(agent, agent._settings.adb_path, argument)
+            continue
+        if task.lower() == "phone":
+            if real_serial:
+                try:
+                    agent._device.switch_serial(real_serial)
+                    agent._tracker.reset()
+                    print(f"Active device: real phone ({real_serial})")
+                except DeviceError as exc:
+                    print(f"Could not switch back to the real phone: {exc}")
+            else:
+                try:
+                    devices = list_devices(agent._settings.adb_path)
+                    ready = [serial for serial, state in devices if state == "device"]
+                    real = next((serial for serial in ready if not serial.startswith("emulator-")), None)
+                    if real is None:
+                        print("No real phone is currently connected.")
+                    else:
+                        agent._device.switch_serial(real)
+                        agent._tracker.reset()
+                        print(f"Active device: real phone ({real})")
+                except DeviceError as exc:
+                    print(f"Could not switch back to the real phone: {exc}")
+            continue
         if runtime is not None:
             if task.lower() == "telegram status":
                 runtime.print_status()
@@ -572,13 +804,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.run_shortcut
         or args.delete_shortcut
         or args.list_devices
+        or args.list_apps
         or args.list_shortcuts
         or args.print_log
         or args.examples_report
     ):
         parser.error("--telegram starts interactive mode; do not combine it with a one-shot command.")
     if (args.telegram_paired or args.telegram_revoke) and (
-        args.task or args.list_devices or args.list_shortcuts or args.run_shortcut
+        args.task or args.list_devices or args.list_apps or args.list_shortcuts or args.run_shortcut
         or args.delete_shortcut or args.print_log or args.examples_report
     ):
         parser.error("Telegram pairing management cannot be combined with another command.")
@@ -589,6 +822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = load_settings(
             require_api_key=not (
                 args.list_devices
+                or args.list_apps
                 or args.list_shortcuts
                 or args.run_shortcut
                 or args.delete_shortcut
@@ -633,6 +867,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _manage_telegram_pairings(settings, args.telegram_revoke, yes=args.yes)
     if args.list_devices:
         return _show_devices(settings)
+    if args.list_apps:
+        device = Device(
+            settings.device_serial,
+            adb_path=settings.adb_path,
+            prefer_uiautomator2=settings.use_uiautomator2,
+            known_apps_file=settings.known_apps_file,
+            app_cache_dir=settings.app_cache_dir,
+            app_cache_days=settings.app_cache_days,
+            app_launch_deny_packages=settings.app_launch_deny_packages,
+        )
+        device.connect()
+        for label, package in sorted(device.launchable_apps().items(), key=lambda item: item[0].casefold()):
+            print(f"{label}\t{package}")
+        return EXIT_OK
     store = ShortcutStore(settings.shortcuts_dir)
     if args.list_shortcuts:
         _show_shortcuts(store)
@@ -657,12 +905,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.device_serial,
         adb_path=settings.adb_path,
         prefer_uiautomator2=settings.use_uiautomator2,
+        known_apps_file=settings.known_apps_file,
+        app_cache_dir=settings.app_cache_dir,
+        app_cache_days=settings.app_cache_days,
+        app_launch_deny_packages=settings.app_launch_deny_packages,
     )
+    real_serial: str | None = settings.device_serial
     try:
         device.connect()
+        real_serial = device.serial
+        print(f"Active device: real phone ({device.serial})")
     except DeviceError as exc:
-        logger.error("%s", exc)
-        return EXIT_DEVICE
+        try:
+            connected = list_devices(settings.adb_path)
+        except DeviceError:
+            connected = []
+        ready = [serial for serial, state in connected if state == "device"]
+        if not ready:
+            print(f"No device connected: {exc}")
+            print("Phil is ready. Type 'emulator' to start a virtual device.")
+        else:
+            print(f"Device unavailable: {exc}")
 
     agent = Agent(
         device,
@@ -716,7 +979,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         telegram_runtime.start()
         try:
             return _interactive(
-                agent, store, telegram_runtime, skip_revoke_confirmation=args.yes
+                agent,
+                store,
+                telegram_runtime,
+                skip_revoke_confirmation=args.yes,
+                real_serial=real_serial,
             )
         finally:
             telegram_runtime.stop()
@@ -734,7 +1001,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_TASK_FAILED
         result = _run_task(agent, shortcut.goal, shortcut=shortcut)
         return EXIT_OK if result.success else EXIT_TASK_FAILED
-    return _interactive(agent, store)
+    return _interactive(agent, store, real_serial=real_serial)
 
 
 if __name__ == "__main__":

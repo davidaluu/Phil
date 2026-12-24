@@ -7,7 +7,16 @@ import stat
 import pytest
 from PIL import Image
 
-from phil.adb import Device, DeviceError, list_devices
+from phil.adb import (
+    Device,
+    DeviceError,
+    KnownAppsError,
+    list_devices,
+    load_known_apps,
+    normalize_app_name,
+    resolve_app_name,
+    resolve_known_app,
+)
 from phil.screen import ScreenTracker
 from tests.helpers import sample_screen
 
@@ -29,6 +38,22 @@ if "screencap" in args:
 if "exec-out" in args:
     print(open(os.environ["FAKE_ADB_XML"]).read())
     print("UI hierchary dumped to: /dev/tty")
+    sys.exit(0)
+if "resolve-activity" in args:
+    joined = " ".join(args)
+    package = args[-1] if args else ""
+    if package and package != "package" and "missing" not in package:
+        print(f"{package}/{package.split('.')[-1].title()}Activity")
+    sys.exit(0)
+if "dumpsys" in args and "package" in args:
+    package = args[-1] if args else ""
+    if package and package != "package" and "missing" not in package:
+        print(f"activity {package}/{package.split('.')[-1].title()}Activity")
+    sys.exit(0)
+if "pm" in args and "path" in args:
+    package = args[-1] if args else ""
+    if "missing" not in package:
+        print(f"package:{package}")
     sys.exit(0)
 if any(a.startswith("monkey") for a in args):
     print("** No activities found to run, monkey aborted." if "missing" in " ".join(args) else "Events injected: 1")
@@ -170,6 +195,81 @@ def test_device_selection_errors(fake_adb, monkeypatch):
     monkeypatch.setenv("FAKE_ADB_DEVICES", "")
     with pytest.raises(DeviceError, match="No phone detected"):
         Device(adb_path=adb_path, prefer_uiautomator2=False).connect()
+
+
+def test_app_resolver_single_normalized_match():
+    lookup = {"WhatsApp": "com.whatsapp", "Facebook": "com.facebook.katana"}
+    assert resolve_app_name(lookup, "whats app") == "com.whatsapp"
+    assert resolve_app_name(lookup, "com.whatsapp") == "com.whatsapp"
+
+
+def test_app_resolver_multiple_or_none_never_guesses():
+    lookup = {"My App": "com.one", "My_App": "com.two"}
+    assert resolve_app_name(lookup, "my app") is None
+    assert resolve_app_name(lookup, "Unknown") is None
+    normalized_collision = {"My App": "com.one", "my-app": "com.two"}
+    assert normalize_app_name("My App") == "myapp"
+    assert resolve_app_name(normalized_collision, "MY APP") is None
+
+
+def test_known_app_table_nicknames_and_variants(tmp_path):
+    path = tmp_path / "known.json"
+    path.write_text(
+        '{"apps":[{"name":"Instagram","nicknames":["IG"],"packages":["com.instagram.android","com.instagram.lite"]}]}',
+        encoding="utf-8",
+    )
+    entries = load_known_apps(path)
+    assert resolve_known_app(entries, "IG")["packages"] == [
+        "com.instagram.android",
+        "com.instagram.lite",
+    ]
+    assert resolve_known_app(entries, "Insta") is None
+
+
+def test_known_app_bad_file_error_is_clear(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(KnownAppsError, match="not valid JSON"):
+        load_known_apps(path)
+
+
+def test_app_disk_cache_per_serial_and_refresh(fake_adb, tmp_path):
+    adb_path, _ = fake_adb
+    device = Device(
+        adb_path=adb_path,
+        prefer_uiautomator2=False,
+        app_cache_dir=tmp_path,
+        app_cache_days=7,
+    )
+    device._serial = "ABC123"
+    device._installed_apps = {"WhatsApp": "com.whatsapp"}
+    device._launcher_activities = {"com.whatsapp": "com.whatsapp/.Main"}
+    device._save_app_cache()
+
+    cached = Device(
+        adb_path=adb_path,
+        prefer_uiautomator2=False,
+        app_cache_dir=tmp_path,
+        app_cache_days=7,
+    )
+    cached._serial = "ABC123"
+    assert cached._load_app_cache()
+    assert cached.installed_app_lookup == {"WhatsApp": "com.whatsapp"}
+
+    cached._serial = "OTHER"
+    assert not cached._load_app_cache()
+
+
+def test_deny_list_requires_exact_name_for_helper(fake_adb):
+    adb_path, _ = fake_adb
+    device = Device(
+        adb_path=adb_path,
+        prefer_uiautomator2=False,
+        app_launch_deny_packages=("com.miui.contentcenter",),
+    )
+    device._installed_apps = {"Xiaomi Content Center": "com.miui.contentcenter"}
+    assert device.resolve_app("Xiaomi Content Center") == "com.miui.contentcenter"
+    assert device.resolve_app("Content") is None
 
 
 def test_missing_adb_binary_has_helpful_message():

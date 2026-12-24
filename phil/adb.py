@@ -18,6 +18,10 @@ import re
 import shlex
 import subprocess
 import time
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+import hashlib
 from collections.abc import Callable, Sequence
 from io import BytesIO
 from typing import Any
@@ -117,6 +121,87 @@ def dump_screen(adb_path: str, serial: str | None, timeout: float = 10.0) -> str
     return xml
 
 
+def normalize_app_name(name: str) -> str:
+    """Normalize an app label for matching without changing package values."""
+    return "".join(character for character in name.casefold() if character.isalnum())
+
+
+def resolve_app_name(
+    lookup: dict[str, str],
+    requested: str,
+) -> str | None:
+    """Resolve only an exact display label or an explicit package name."""
+    stripped = requested.strip()
+    if not stripped:
+        return None
+    if stripped in lookup.values():
+        return stripped
+    normalized = normalize_app_name(stripped)
+    if not normalized:
+        return None
+    matches = {
+        package
+        for label, package in lookup.items()
+        if normalize_app_name(label) == normalized
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+class KnownAppsError(ValueError):
+    """Raised when an editable known-app table cannot be read safely."""
+
+
+def load_known_apps(path: str | Path) -> list[dict[str, Any]]:
+    """Load and lightly validate known_apps.json, returning tolerant normalized entries."""
+    source = Path(path)
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise KnownAppsError(f"Known apps file '{source}' does not exist.") from exc
+    except json.JSONDecodeError as exc:
+        raise KnownAppsError(f"Known apps file '{source}' is not valid JSON: {exc}") from exc
+    entries = raw.get("apps", raw) if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        raise KnownAppsError(f"Known apps file '{source}' must contain a JSON list or an object with an 'apps' list.")
+
+    result: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            raise KnownAppsError(f"Known apps entry {index} in '{source}' must be a JSON object.")
+        name = str(entry.get("name") or entry.get("canonical") or "").strip()
+        packages = entry.get("packages")
+        if isinstance(packages, str):
+            packages = [packages]
+        nicknames = entry.get("nicknames", [])
+        if not name:
+            raise KnownAppsError(f"Known apps entry {index} in '{source}' has no canonical name.")
+        if not isinstance(packages, list) or not packages:
+            raise KnownAppsError(f"Known apps entry '{name}' in '{source}' has no package names.")
+        if not isinstance(nicknames, list):
+            nicknames = [str(nicknames)] if nicknames else []
+        clean_packages = [str(package).strip() for package in packages if str(package).strip()]
+        if not all(_PACKAGE_RE.fullmatch(package) for package in clean_packages):
+            raise KnownAppsError(f"Known apps entry '{name}' in '{source}' has an invalid package name.")
+        clean_nicknames = [str(nickname).strip() for nickname in nicknames if str(nickname).strip()]
+        result.append({"name": name, "nicknames": clean_nicknames, "packages": clean_packages})
+    return result
+
+
+def resolve_known_app(entries: list[dict[str, Any]], requested: str) -> dict[str, Any] | None:
+    """Resolve a canonical name or nickname with exact normalized matching only."""
+    normalized = normalize_app_name(requested)
+    if not normalized:
+        return None
+    matches: list[dict[str, Any]] = []
+    for entry in entries:
+        names = [entry["name"], *entry["nicknames"]]
+        if any(normalize_app_name(name) == normalized for name in names):
+            matches.append(entry)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
 class Device:
     """A connected Android phone."""
 
@@ -126,12 +211,24 @@ class Device:
         *,
         adb_path: str = "adb",
         prefer_uiautomator2: bool = True,
+        known_apps_file: str | Path = "known_apps.json",
+        app_cache_dir: str | Path = ".phil/app-cache",
+        app_cache_days: int = 7,
+        app_launch_deny_packages: Sequence[str] = (),
     ) -> None:
         self._requested_serial = serial
         self._serial: str | None = None
         self._adb_path = adb_path
         self._prefer_u2 = prefer_uiautomator2
         self._u2: Any | None = None
+        self._installed_apps: dict[str, str] = {}
+        self._launcher_activities: dict[str, str] = {}
+        self._known_apps_file = Path(known_apps_file)
+        self._app_cache_dir = Path(app_cache_dir)
+        self._app_cache_days = app_cache_days
+        self._app_launch_deny_packages = frozenset(
+            package.strip() for package in app_launch_deny_packages if package.strip()
+        )
 
     # ------------------------------------------------------------------ setup
 
@@ -144,6 +241,20 @@ class Device:
     def backend(self) -> str:
         """Name of the backend currently in use."""
         return "uiautomator2" if self._u2 is not None else "adb"
+
+    def switch_serial(self, serial: str) -> None:
+        """Switch this existing Device instance to another connected ADB serial."""
+        self._requested_serial = serial
+        self._u2 = None
+        self._installed_apps = {}
+        self._launcher_activities = {}
+        self._serial = self._select_serial()
+        logger.info("Using device %s", self._serial)
+        if self._prefer_u2:
+            self._connect_uiautomator2()
+        else:
+            logger.info("uiautomator2 is disabled; using plain ADB (slower screen reads).")
+        logger.info("Screen backend: %s", self.backend)
 
     def connect(self) -> None:
         """Pick a phone and set up the best available backend.
@@ -158,6 +269,7 @@ class Device:
         else:
             logger.info("uiautomator2 is disabled; using plain ADB (slower screen reads).")
         logger.info("Screen backend: %s", self.backend)
+        self.refresh_installed_apps()
 
     def _select_serial(self) -> str:
         devices = list_devices(self._adb_path)
@@ -294,6 +406,285 @@ class Device:
 
         return self.screenshot_via_adb()
 
+    @property
+    def installed_app_names(self) -> tuple[str, ...]:
+        """Session-cached launchable app display labels."""
+        return tuple(sorted(self._installed_apps, key=str.casefold))
+
+    @property
+    def installed_app_lookup(self) -> dict[str, str]:
+        """Copy of the session-cached display-label to package lookup."""
+        return dict(self._installed_apps)
+
+    def resolve_app(self, requested: str) -> str | None:
+        resolved = resolve_app_name(self._installed_apps, requested)
+        if resolved in self._app_launch_deny_packages:
+            normalized = normalize_app_name(requested)
+            exact_label = any(
+                normalize_app_name(label) == normalized
+                and package == resolved
+                for label, package in self._installed_apps.items()
+            )
+            if not exact_label:
+                return None
+        return resolved
+
+    def resolve_known_app(self, requested: str) -> dict[str, Any] | None:
+        try:
+            entries = load_known_apps(self._known_apps_file)
+        except KnownAppsError as exc:
+            logger.error("%s", exc)
+            return None
+        return resolve_known_app(entries, requested)
+
+    def is_package_installed(self, package: str) -> bool:
+        """Check one package through pm; variants that are absent are skipped quickly."""
+        if not _PACKAGE_RE.fullmatch(package):
+            return False
+        try:
+            output = self._adb("shell", "pm", "path", package)
+        except DeviceError:
+            return False
+        return "package:" in output
+
+    def launchable_apps(self) -> dict[str, str]:
+        """Return launchable display labels and packages for CLI/list output."""
+        return dict(self._installed_apps)
+
+    def launcher_activity(self, package: str) -> str | None:
+        """Resolve and return a real MAIN/LAUNCHER component, or None."""
+        if package in self._launcher_activities:
+            return self._launcher_activities[package]
+        if not _PACKAGE_RE.fullmatch(package):
+            return None
+        try:
+            output = self._adb(
+                "shell",
+                "cmd",
+                "package",
+                "resolve-activity",
+                "--brief",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                package,
+            )
+        except DeviceError:
+            output = ""
+        match = re.search(
+            r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]*)+)/([A-Za-z0-9_.$]+)",
+            output,
+        )
+        if not match:
+            try:
+                output = self._adb("shell", "dumpsys", "package", package)
+            except DeviceError:
+                return None
+            match = re.search(
+                r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]*)+)/([A-Za-z0-9_.$]+).*?"
+                r"(?:MAIN|LAUNCHER)",
+                output,
+                re.DOTALL,
+            )
+        if match:
+            component = f"{match.group(1)}"
+            activity = match.group(2)
+            resolved = f"{component}/{activity}"
+            self._launcher_activities[package] = resolved
+            return resolved
+        return None
+
+    def _app_cache_path(self) -> Path:
+        digest = hashlib.sha256((self._serial or "unknown").encode("utf-8")).hexdigest()[:16]
+        return self._app_cache_dir / f"{digest}.json"
+
+    def _load_app_cache(self) -> bool:
+        path = self._app_cache_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return False
+        if not isinstance(raw, dict) or raw.get("serial") != self._serial:
+            return False
+        try:
+            built_at = datetime.fromisoformat(str(raw["built_at"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+        age = datetime.now(timezone.utc) - built_at
+        if age.total_seconds() < 0 or age.total_seconds() > self._app_cache_days * 86400:
+            return False
+        apps = raw.get("apps")
+        if not isinstance(apps, list):
+            return False
+        lookup: dict[str, str] = {}
+        activities: dict[str, str] = {}
+        for app in apps:
+            if not isinstance(app, dict):
+                continue
+            label = str(app.get("label") or "").strip()
+            package = str(app.get("package") or "").strip()
+            activity = str(app.get("activity") or "").strip()
+            if label and _PACKAGE_RE.fullmatch(package):
+                lookup[label] = package
+                if activity:
+                    activities[package] = activity
+        self._installed_apps = lookup
+        self._launcher_activities = activities
+        logger.info("Loaded %d launchable apps from disk cache %s.", len(lookup), path)
+        return bool(lookup)
+
+    def _save_app_cache(self) -> None:
+        path = self._app_cache_path()
+        apps = [
+            {
+                "label": label,
+                "package": package,
+                "activity": self._launcher_activities.get(package, ""),
+            }
+            for label, package in sorted(self._installed_apps.items())
+        ]
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(
+                    {"serial": self._serial, "built_at": datetime.now(timezone.utc).isoformat(), "apps": apps},
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            temporary.chmod(0o600)
+            temporary.replace(path)
+        except OSError as exc:
+            logger.warning("Could not write app cache %s: %s", path, exc)
+
+    def refresh_installed_apps(self, *, force: bool = False) -> None:
+        """Build the launchable-app lookup once per connection, preferring uiautomator2."""
+        if not force and self._load_app_cache():
+            return
+        if self._u2 is not None:
+            try:
+                packages: list[str] = []
+                app_list = getattr(self._u2, "app_list", None)
+                if callable(app_list):
+                    result = app_list("user")
+                    if isinstance(result, dict):
+                        packages = [str(package) for package in result]
+                    elif isinstance(result, (list, tuple, set)):
+                        packages = [str(package) for package in result]
+                if not packages:
+                    result = app_list() if callable(app_list) else None
+                    if isinstance(result, dict):
+                        packages = [str(package) for package in result]
+                    elif isinstance(result, (list, tuple, set)):
+                        packages = [str(package) for package in result]
+                lookup: dict[str, str] = {}
+                app_info = getattr(self._u2, "app_info", None)
+                for package in packages:
+                    activity = self.launcher_activity(package)
+                    if not activity:
+                        continue
+                    label = ""
+                    if callable(app_info):
+                        try:
+                            info = app_info(package)
+                            if isinstance(info, dict):
+                                label = str(info.get("name") or info.get("label") or "")
+                        except Exception:  # noqa: BLE001
+                            pass
+                    lookup[label.strip() or package.rsplit(".", 1)[-1].replace("_", " ").title()] = package
+                if lookup:
+                    self._installed_apps = lookup
+                    self._save_app_cache()
+                    logger.info("Resolved %d launchable apps through uiautomator2.", len(lookup))
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not enumerate apps with uiautomator2: %s", exc)
+
+        packages: list[str] = []
+        for pm_args in (
+            ("shell", "pm", "list", "packages", "-3"),
+            ("shell", "pm", "list", "packages", "-e"),
+        ):
+            try:
+                output = self._adb(*pm_args)
+            except DeviceError:
+                continue
+            for line in output.splitlines():
+                if line.startswith("package:"):
+                    package = line.split(":", 1)[1].strip()
+                    if package:
+                        packages.append(package)
+        lookup: dict[str, str] = {}
+        for package in sorted(set(packages)):
+            activity = self.launcher_activity(package)
+            if not activity:
+                continue
+            label = package.rsplit(".", 1)[-1].replace("_", " ").title()
+            output = self._adb("shell", "dumpsys", "package", package)
+            label_match = re.search(r"application-label(?:-[^:]+)?='([^']+)'", output)
+            if label_match:
+                label = label_match.group(1)
+            lookup[label] = package
+        self._installed_apps = lookup
+        self._save_app_cache()
+        logger.info("Resolved %d launchable-app candidates through ADB.", len(lookup))
+
+    def foreground_package(self) -> str:
+        """Return the foreground app package using uiautomator2 or ADB."""
+        if self._u2 is not None:
+            try:
+                app_current = getattr(self._u2, "app_current", None)
+                if callable(app_current):
+                    current = app_current()
+                    if isinstance(current, dict):
+                        package = str(current.get("package") or "")
+                        if package:
+                            return package
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            output = self._adb(
+                "shell", "dumpsys", "window", "windows",
+            )
+        except DeviceError:
+            return ""
+        match = re.search(r"mCurrentFocus=.*?\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/", output)
+        if match:
+            return match.group(1)
+        match = re.search(r"mResumedActivity:.*?\b([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/", output)
+        return match.group(1) if match else ""
+
+    def default_home_package(self) -> str:
+        """Query Android for the package of the default launcher/home activity."""
+        try:
+            output = self._adb(
+                "shell",
+                "cmd",
+                "package",
+                "resolve-activity",
+                "--brief",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.HOME",
+            )
+        except DeviceError:
+            return ""
+        for line in output.splitlines():
+            match = re.search(r"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/", line)
+            if match:
+                return match.group(1)
+        return ""
+
+    def is_launcher_screen(self) -> bool:
+        """Return true only when the foreground package matches the default home activity."""
+        foreground = self.foreground_package()
+        home = self.default_home_package()
+        return bool(foreground and home and foreground == home)
+
     def screenshot_via_adb(self) -> bytes:
         """Capture a PNG directly from ADB, without using the optional screen backend."""
         args = ["exec-out", "screencap", "-p"]
@@ -378,6 +769,14 @@ class Device:
         if not ok:
             self._adb("shell", f"input keyevent {code}")
 
+    def open_url(self, url: str) -> None:
+        """Open one URL through Android's VIEW intent."""
+        command = (
+            "am start -a android.intent.action.VIEW "
+            f"-d {shlex.quote(url)}"
+        )
+        self._adb("shell", command)
+
     def type_text(self, text: str, clear: bool = True) -> None:
         """Type into the focused field, replacing its content when ``clear`` is true.
 
@@ -398,17 +797,22 @@ class Device:
         self._adb("shell", f"input text {shlex.quote(escaped)}")
 
     def launch_app(self, package: str) -> None:
-        """Start an app by package name (e.g. ``com.android.settings``)."""
+        """Start a package through its resolved MAIN/LAUNCHER activity."""
         if not _PACKAGE_RE.match(package):
             raise DeviceError(f"'{package}' is not a valid Android package name.")
-        ok, _ = self._via_u2("launch app", lambda d: d.app_start(package))
-        if ok:
-            return
-        output = self._adb(
-            "shell", f"monkey -p {package} -c android.intent.category.LAUNCHER 1"
+        activity = self.launcher_activity(package)
+        if not activity:
+            raise DeviceError(f"Could not launch '{package}': no MAIN/LAUNCHER activity was found.")
+        command = f"am start -n {activity}"
+        logger.debug(
+            "App launch: package=%s launcher_activity=%s exact_command=%s",
+            package,
+            activity,
+            command,
         )
-        if "No activities found" in output or "monkey aborted" in output:
-            raise DeviceError(f"Could not launch '{package}': the app is not installed.")
+        output = self._adb("shell", "am", "start", "-n", activity)
+        if "Error" in output or "does not exist" in output:
+            raise DeviceError(f"Could not launch '{activity}': {output.strip()}")
 
     def statusbar(self, command: str) -> None:
         """Open or close the notification shade / quick settings."""

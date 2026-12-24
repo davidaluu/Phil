@@ -125,6 +125,8 @@ python main.py
 
 Type a task and press Enter. When it finishes, you get a new `Task>` prompt. Type `exit` (or press Ctrl+D) to quit.
 
+At the `Task>` prompt, type `emulator` to start and switch to an Android virtual device. Use `emulator <name>` to select a specific AVD directly; type `phone` to switch back to the real phone. Set `EMULATOR_PATH` in `.env` when the emulator executable is outside your Android SDK.
+
 ### One-shot mode
 
 ```bash
@@ -179,10 +181,39 @@ text**, so keep shortcut files private. A hand-written format example is in
 | `-y`, `--yes` | Skip confirmations for risky actions and shortcut deletion |
 | `--log-level LEVEL` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `--list-devices` | Show connected phones and exit |
+| `--list-apps` | Show installed launchable apps and exact Android package names |
 | `--list-shortcuts` | List saved shortcuts and exit |
 | `--run NAME` | Replay a saved shortcut |
 | `--delete NAME` | Delete a saved shortcut |
 | `--version` | Print the version |
+
+### App launching
+
+Phil first checks `known_apps.json` for canonical names and nicknames, then checks
+which package variants are installed and verifies the foreground package. If that
+fails, it resolves an exact installed-app label and finally opens the home screen
+and clicks the requested text. Phone-maker apps such as Camera, Gallery, Phone,
+Messages, Calendar, and Clock intentionally are not in the table because package
+names vary by manufacturer.
+
+Run `python main.py --list-apps` to print launchable labels and package names.
+Edit `known_apps.json` to add your own entries; mistakes produce a clear error
+rather than silently guessing:
+
+```json
+{
+  "apps": [
+    {
+      "name": "My App",
+      "nicknames": ["MA"],
+      "packages": ["com.example.app", "com.example.app.variant"]
+    }
+  ]
+}
+```
+
+Set `KNOWN_APPS_FILE` to use another table. `APP_CACHE_DIR` stores a per-device
+disk cache, refreshed after misses or after `APP_CACHE_DAYS` (7 by default).
 
 ## Use Phil from Claude Code, Codex and other agents
 
@@ -604,6 +635,12 @@ When `VISION_ENABLED=true`, it can request a screenshot when the pruned tree has
 than `VISION_MIN_ELEMENTS` elements, after `VISION_FAILURE_STREAK` consecutive failed
 or repeated/no-effect actions, or when the model explicitly returns `take_screenshot`.
 `VISION_MAX_PER_RUN` caps captures, including blank screens.
+Today a model can choose `tap_xy` only after a screenshot is available: the automatic
+screenshot conditions are `VISION_ENABLED=true` plus a sparse tree
+(`element_count < VISION_MIN_ELEMENTS`) or a failure/repeat streak at least
+`VISION_FAILURE_STREAK`; `take_screenshot` can also supply one. Automatic captures
+stop at `VISION_MAX_PER_RUN`. Phil now blocks coordinate taps on the launcher and
+requires a failed/no-match normal click fallback by default.
 Screenshots are resized and sent with that model request, which can add API cost and
 latency. See [Safety and privacy](#safety-and-privacy) before enabling screenshots.
 `VISION_VERIFY_DONE` is accepted in configuration but currently has no effect.
@@ -643,6 +680,9 @@ Phil taps, types and swipes on a **real phone** using real accounts. Treat it ac
 | `rate limit` / timeouts | Wait and retry, raise `REQUEST_TIMEOUT`, or choose a faster model. |
 | `The model returned an invalid action` repeatedly | Use a stronger `AGENT_MODEL_NAME`, or set `ALWAYS_SEND_FULL_TREE=true`. |
 | `Element not found: '…'` | The model guessed an id that is not on screen. Usually self-corrects; if not, try a stronger model or run with `--log-level DEBUG`. |
+| `Cannot use tap_xy on the launcher/home screen` | Phil is preventing coordinate taps on the launcher. Use `launch_app` with an installed app name or click the icon by text. |
+| `App '…' is not uniquely installed/resolvable` | The app name is unknown or ambiguous. Use a name shown in the installed-app prompt or the exact Android package name. |
+| Wrong app opens during `launch_app` | Enable `DEBUG` logging and check requested name, label, package, exact component command, and foreground package. Phil treats MAIN/LAUNCHER entries only as launch candidates and rejects foreground mismatch. |
 | Run ends `stuck` | The same action repeated with no change. Rephrase the task, make it more specific, or complete the blocking step by hand and rerun. |
 | Run ends `max_steps` | The task needs more steps. Raise `MAX_STEPS`, or split the task. |
 | Phil cannot see the notification shade | By default system UI is hidden from the model. Set `IGNORED_PACKAGES=none` (this also shows the status bar). |

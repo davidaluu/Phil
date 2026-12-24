@@ -40,10 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the non-interactive command parser."""
     parser = argparse.ArgumentParser(prog="phil")
     parser.add_argument("--serial", help="Phone serial (overrides DEVICE_SERIAL).")
+    parser.add_argument("--list-apps", action="store_true", help="List launchable installed apps.")
     parser.add_argument("--json", action="store_true", help="Print a JSON result.")
     commands = parser.add_subparsers(
         dest="command",
-        required=True,
+        required=False,
         parser_class=_CommandArgumentParser,
     )
 
@@ -130,6 +131,10 @@ def _connect_device(settings: Settings) -> Device:
         settings.device_serial,
         adb_path=settings.adb_path,
         prefer_uiautomator2=settings.use_uiautomator2,
+        known_apps_file=settings.known_apps_file,
+        app_cache_dir=settings.app_cache_dir,
+        app_cache_days=settings.app_cache_days,
+        app_launch_deny_packages=settings.app_launch_deny_packages,
     )
     device.connect()
     return device
@@ -398,6 +403,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         logging.disable(logging.CRITICAL)
     try:
+        if args.list_apps:
+            settings = _settings(args, require_api_key=False)
+            device = _connect_device(settings)
+            for label, package in sorted(
+                device.launchable_apps().items(),
+                key=lambda item: item[0].casefold(),
+            ):
+                print(f"{label}\t{package}")
+            return EXIT_OK
+        if args.command is None:
+            parser.print_help()
+            return EXIT_ERROR
         if args.command == "devices":
             return _devices(args)
         if args.command == "screen":

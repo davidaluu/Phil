@@ -1,0 +1,20 @@
+{
+  "apps": [
+    {"name": "WhatsApp", "nicknames": ["WA"], "packages": ["com.whatsapp", "com.whatsapp.w4b"]},
+    {"name": "WhatsApp Business", "nicknames": ["WAB"], "packages": ["com.whatsapp.w4b"]},
+    {"name": "Instagram", "nicknames": ["IG"], "packages": ["com.instagram.android"]},
+    {"name": "Facebook", "nicknames": ["FB"], "packages": ["com.facebook.katana"]},
+    {"name": "Messenger", "nicknames": ["FB Messenger"], "packages": ["com.facebook.orca"]},
+    {"name": "Telegram", "nicknames": [], "packages": ["org.telegram.messenger", "org.telegram.messenger.web"]},
+    {"name": "X", "nicknames": ["Twitter"], "packages": ["com.twitter.android"]},
+    {"name": "Snapchat", "nicknames": ["Snap"], "packages": ["com.snapchat.android"]},
+    {"name": "TikTok", "nicknames": [], "packages": ["com.zhiliaoapp.musically", "com.ss.android.ugc.trill"]},
+    {"name": "YouTube", "nicknames": ["YT"], "packages": ["com.google.android.youtube"]},
+    {"name": "Chrome", "nicknames": ["Google Chrome"], "packages": ["com.android.chrome"]},
+    {"name": "Gmail", "nicknames": [], "packages": ["com.google.android.gm"]},
+    {"name": "Google Maps", "nicknames": ["Maps"], "packages": ["com.google.android.apps.maps"]},
+    {"name": "Spotify", "nicknames": [], "packages": ["com.spotify.music"]},
+    {"name": "Play Store", "nicknames": ["Google Play", "Google Play Store"], "packages": ["com.android.vending"]},
+    {"name": "Settings", "nicknames": ["Phone Settings"], "packages": ["com.android.settings"]}
+  ]
+}

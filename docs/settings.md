@@ -57,6 +57,14 @@ match the settings loader in `phil/config.py`.
 | `VISION_MAX_PER_RUN` | `3` | Screenshot-attempt limit per task (0–20) |
 | `VISION_VERIFY_DONE` | `false` | Currently parsed but unused; changing it does not affect completion verification |
 | `VISION_SAVE_DIR` | *(none)* | Save prepared screenshots here when set; otherwise they are not saved |
+| `APP_RESOLVER_ENABLED` | `true` | Resolve launch_app package names and app display names through the session app lookup |
+| `KNOWN_APPS_FILE` | `known_apps.json` | Editable known-app table for fast direct launch; entries contain canonical name, nicknames, and package variants |
+| `APP_CACHE_DIR` | `.phil/app-cache` | Directory for per-device installed launchable-app caches |
+| `APP_CACHE_DAYS` | `7` | Maximum age of a disk app cache before refresh (1–365) |
+| `APP_LAUNCH_DENY_PACKAGES` | Xiaomi/MIUI helper packages | Comma-separated system helper packages excluded from name lookup; `none` disables the list |
+| `TAP_XY_BLOCK_ON_LAUNCHER` | `true` | Reject tap_xy while the default launcher is foreground; use launch_app or click by text |
+| `TAP_XY_REQUIRE_NORMAL_CLICK_FALLBACK` | `true` | Require vision, a sparse tree, non-launcher state, and a failed/no-match normal click before tap_xy |
+| `POST_TAP_VERIFY` | `true` | Verify foreground app and screen after tap_xy; return to the prior screen on unexpected state |
 | `TELEGRAM_BOT_TOKEN` | *(required with `--telegram`)* | Secret token from @BotFather; validated but never printed |
 | `TELEGRAM_PROGRESS` | `steps` | Telegram progress detail: `steps`, `summary` or `off` |
 | `TELEGRAM_CONFIRM_TIMEOUT` | `120` | Seconds to wait for Telegram confirmation before denying (1–3600) |

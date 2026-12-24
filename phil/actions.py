@@ -33,7 +33,7 @@ DEVICE_ACTIONS = (
     TARGET_REQUIRED
     | KEY_ACTIONS
     | frozenset(STATUSBAR_ACTIONS)
-    | frozenset({"scroll_forward", "scroll_backward", "launch_app", "wait", "tap_xy"})
+    | frozenset({"scroll_forward", "scroll_backward", "launch_app", "open_url", "wait", "tap_xy"})
 )
 VALID_ACTIONS = DEVICE_ACTIONS | CONTROL_ACTIONS
 LIVE_ACTIONS = frozenset({
@@ -90,6 +90,7 @@ class Action:
     target: str | None = None
     text: str | None = None
     package: str | None = None
+    url: str | None = None
     amount: float | None = None
     value: float | None = None
     x: float | None = None
@@ -130,12 +131,15 @@ class Action:
 
         text = _as_optional_str(payload, "text")
         package = _as_optional_str(payload, "package")
+        url = _as_optional_str(payload, "url")
         if name in TARGET_REQUIRED and target is None and not live_mode:
             raise ActionError(f"Action '{name}' needs a 'target'.")
         if name == "type" and text is None:
             raise ActionError("Action 'type' needs a 'text' value.")
         if name == "launch_app" and not package:
             raise ActionError("Action 'launch_app' needs a 'package' value.")
+        if name == "open_url" and not url:
+            raise ActionError("Action 'open_url' needs a 'url' value.")
         x = y = None
         if name == "tap_xy":
             x = _as_float(payload, "x")
@@ -164,6 +168,7 @@ class Action:
             target=target,
             text=text,
             package=package,
+            url=url,
             amount=_as_float(payload, "amount"),
             value=_as_float(payload, "value"),
             x=x,
@@ -181,7 +186,7 @@ class Action:
     def as_dict(self) -> dict[str, Any]:
         """The action's meaningful fields, used for history and repeat detection."""
         data: dict[str, Any] = {"action": self.name}
-        for key in ("target", "text", "package", "amount", "value", "x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
+        for key in ("target", "text", "package", "url", "amount", "value", "x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
             value = getattr(self, key)
             if value is not None:
                 data[key] = value
@@ -203,6 +208,8 @@ class Action:
             parts.append(f'text="{shown}{ellipsis}"')
         if self.package:
             parts.append(f"package={self.package}")
+        if self.url:
+            parts.append(f"url={self.url}")
         return " ".join(parts)
 
 
@@ -226,10 +233,15 @@ class ActionExecutor:
         device: Device,
         tracker: ScreenTracker,
         sleep: Callable[[float], None] = time.sleep,
+        *,
+        app_resolver_enabled: bool = True,
+        tap_xy_block_on_launcher: bool = True,
     ) -> None:
         self._device = device
         self._tracker = tracker
         self._sleep = sleep
+        self._app_resolver_enabled = app_resolver_enabled
+        self._tap_xy_block_on_launcher = tap_xy_block_on_launcher
         self._handlers: dict[str, Callable[[Action], ExecutionResult]] = {
             "click": self._click,
             "long_click": self._long_click,
@@ -242,6 +254,7 @@ class ActionExecutor:
             "scroll_forward": lambda action: self._scroll(action, forward=True),
             "scroll_backward": lambda action: self._scroll(action, forward=False),
             "launch_app": self._launch_app,
+            "open_url": self._open_url,
             "wait": self._wait,
         }
         for key_name in KEY_ACTIONS:
@@ -281,6 +294,16 @@ class ActionExecutor:
     # --------------------------------------------------------------- handlers
 
     def _tap_xy(self, action: Action, screenshot: Screenshot | None) -> ExecutionResult:
+        if self._tap_xy_block_on_launcher:
+            try:
+                if callable(getattr(self._device, "is_launcher_screen", None)) and self._device.is_launcher_screen():
+                    return ExecutionResult(
+                        False,
+                        "Cannot use tap_xy on the launcher/home screen. Use launch_app "
+                        "with an app name or click an icon by text in the UI tree.",
+                    )
+            except DeviceError as exc:
+                return ExecutionResult(False, f"Cannot verify launcher state before tap_xy: {exc}")
         if screenshot is None:
             return ExecutionResult(False, "Cannot use tap_xy: no screenshot has been sent in this run.")
         assert action.x is not None and action.y is not None
@@ -393,10 +416,132 @@ class ActionExecutor:
         self._device.statusbar(STATUSBAR_ACTIONS[action.name])
         return ExecutionResult(True, f"Ran {action.name}.")
 
+    def _open_url(self, action: Action) -> ExecutionResult:
+        url = action.url or ""
+        self._device.open_url(url)
+        return ExecutionResult(True, f"Opened URL {url}.")
+
     def _launch_app(self, action: Action) -> ExecutionResult:
-        package = action.package or ""
-        self._device.launch_app(package)
-        return ExecutionResult(True, f"Launched {package}.")
+        requested = action.package or ""
+        import time
+        started = time.perf_counter()
+
+        def try_launch(package: str, label: str, path: str) -> tuple[bool, str]:
+            logger.debug(
+                "App launch requested name=%r label_matched=%r package=%s path=%s",
+                requested,
+                label,
+                package,
+                path,
+            )
+            try:
+                self._device.launch_app(package)
+            except (DeviceError, AttributeError) as exc:
+                logger.warning("App launch failed for %s: %s", package, exc)
+                return False, ""
+            self._sleep(0.3)
+            foreground = getattr(self._device, "foreground_package", lambda: "")()
+            logger.debug(
+                "App launch foreground: requested=%r expected=%s package=%s label=%r",
+                requested,
+                package,
+                foreground,
+                label,
+            )
+            if not foreground:
+                logger.warning("Could not verify foreground package after launch of %s.", package)
+                return False, ""
+            if foreground != package:
+                logger.warning(
+                    "Launch verification mismatch: requested=%r expected=%s opened=%s.",
+                    requested,
+                    package,
+                    foreground,
+                )
+                self._device.press("back")
+                self._sleep(0.2)
+                if getattr(self._device, "foreground_package", lambda: "")() != foreground:
+                    self._device.press("home")
+                else:
+                    self._device.press("home")
+                self._sleep(0.3)
+                return False, foreground
+            logger.info(
+                "App launch took %.3fs via %s: requested=%r package=%s",
+                time.perf_counter() - started,
+                path,
+                requested,
+                package,
+            )
+            return True, foreground
+
+        if self._app_resolver_enabled:
+            known_resolver = getattr(self._device, "resolve_known_app", None)
+            if callable(known_resolver):
+                known = known_resolver(requested)
+                if known is not None:
+                    for package in known["packages"]:
+                        is_installed = getattr(self._device, "is_package_installed", lambda _p: True)
+                        if not is_installed(package):
+                            continue
+                        ok, _ = try_launch(package, known["name"], "table")
+                        if ok:
+                            return ExecutionResult(True, f"Launched {package} via known-app table.")
+
+            resolver = getattr(self._device, "resolve_app", None)
+            refresh = getattr(self._device, "refresh_installed_apps", None)
+            if callable(refresh):
+                refresh(force=True)
+            if callable(resolver):
+                resolved = resolver(requested)
+                if resolved is not None:
+                    ok, _ = try_launch(resolved, requested, "lookup")
+                    if ok:
+                        return ExecutionResult(True, f"Launched {resolved} via installed-app lookup.")
+                lookup = getattr(self._device, "installed_app_lookup", {})
+                if requested in lookup or any(
+                    str(label).strip() == requested.strip()
+                    for label in lookup
+                ):
+                    return ExecutionResult(
+                        False,
+                        f"App '{requested}' is not uniquely installed/resolvable.",
+                    )
+
+        # Explicit package names remain supported when no name resolver succeeds.
+        lookup = getattr(self._device, "installed_app_lookup", {})
+        if requested in lookup.values():
+            ok, _ = try_launch(requested, requested, "lookup")
+            if ok:
+                return ExecutionResult(True, f"Launched {requested} via explicit package name.")
+        if "." in requested and " " not in requested:
+            ok, _ = try_launch(requested, requested, "explicit-package")
+            if ok:
+                return ExecutionResult(True, f"Launched {requested} via explicit package name.")
+
+        # Final fallback: return home and click the exact requested text in the UI tree.
+        self._device.press("home")
+        self._sleep(0.5)
+        try:
+            xml = self._device.dump_ui()
+            self._tracker.update(xml)
+        except (DeviceError, ScreenError):
+            return ExecutionResult(False, f"App '{requested}' could not be launched.")
+        node = self._tracker.find(requested, climb=True)
+        if node is None:
+            return ExecutionResult(False, f"App '{requested}' was not found in the known table or UI.")
+        self._device.tap(*node.center)
+        self._sleep(0.3)
+        foreground = getattr(self._device, "foreground_package", lambda: "")()
+        logger.info(
+            "App launch took %.3fs via icon: requested=%r foreground=%s",
+            time.perf_counter() - started,
+            requested,
+            foreground,
+        )
+        if foreground:
+            return ExecutionResult(True, f"Launched app '{requested}' via home-screen icon.")
+        return ExecutionResult(False, f"Could not verify app '{requested}' via home-screen icon.")
 
     def _wait(self, action: Action) -> ExecutionResult:
         self._sleep(_WAIT_SECONDS)

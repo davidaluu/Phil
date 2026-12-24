@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol
+from urllib.parse import parse_qs, urlsplit
 
 from phil.actions import CONTROL_ACTIONS, Action, ActionError, ActionExecutor, ExecutionResult
 from phil.adb import Device, DeviceError
@@ -57,6 +58,85 @@ _RISKY_PATTERN = re.compile(
 )
 
 
+def tap_xy_fallback_allowed(
+    *,
+    vision_enabled: bool,
+    tree_element_count: int,
+    vision_min_elements: int,
+    is_launcher: bool,
+    normal_click_failed: bool,
+    no_tree_match: bool,
+) -> tuple[bool, str]:
+    """Explain whether a NORMAL-mode coordinate tap is allowed."""
+    if not vision_enabled:
+        return False, "tap_xy blocked: vision is disabled"
+    if tree_element_count >= vision_min_elements:
+        return False, "tap_xy blocked: the UI tree is not sparse"
+    if is_launcher:
+        return False, "tap_xy blocked: foreground is the launcher"
+    if not (normal_click_failed or no_tree_match):
+        return False, "tap_xy blocked: no normal click has failed or lacked a tree match"
+    return True, (
+        "tap_xy allowed: vision enabled; "
+        f"tree sparse ({tree_element_count} < {vision_min_elements}); "
+        "not launcher; "
+        f"normal fallback evidence: {'failed click' if normal_click_failed else 'no tree match'}"
+    )
+
+
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![@\w])(?:www\.)?[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+(?:/[^\s<>\"]*)?"
+)
+
+
+def _normalize_open_url(url: str) -> str:
+    raw = url.strip().rstrip(".,)")
+    if "://" not in raw and _BARE_DOMAIN_RE.fullmatch(raw):
+        raw = "https://" + raw
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    if parsed.scheme.lower() in {"http", "https"}:
+        host = (parsed.hostname or "").lower()
+        try:
+            port = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            return raw
+        path = parsed.path or ""
+        if path != "/" and path.endswith("/"):
+            path = path[:-1]
+        suffix = f"?{parsed.query}" if parsed.query else ""
+        if parsed.fragment:
+            suffix += f"#{parsed.fragment}"
+        return f"{parsed.scheme.lower()}://{host}{port}{path}{suffix}"
+    return raw
+
+
+def _is_google_search_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme.lower() == "https"
+            and (parsed.hostname or "").lower() in {"google.com", "www.google.com"}
+            and parsed.path == "/search"
+            and bool(parse_qs(parsed.query).get("q"))
+        )
+    except ValueError:
+        return False
+
+
+def _url_was_typed_by_user(url: str, user_task: str) -> bool:
+    normalized = _normalize_open_url(url)
+    candidates = re.findall(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"]+", user_task)
+    candidates.extend(_BARE_DOMAIN_RE.findall(user_task))
+    for candidate in candidates:
+        if _normalize_open_url(candidate) == normalized:
+            return True
+    return False
+
+
 def action_risk_reason(
     settings: Settings,
     tracker: ScreenTracker | None,
@@ -64,8 +144,16 @@ def action_risk_reason(
     *,
     plan_step: str = "",
     user_approved: bool = False,
+    user_task: str = "",
 ) -> str | None:
     """Return the existing risky-action warning for a single externally chosen action."""
+    if action.name == "open_url":
+        if not settings.confirm_risky:
+            return None
+        url = action.url or ""
+        if _is_google_search_url(url) or _url_was_typed_by_user(url, user_task):
+            return None
+        return f"Open this link: {url}"
     if not settings.confirm_risky or user_approved:
         return None
     if action.name == "tap_xy":
@@ -306,6 +394,8 @@ class _RunContext:
     settle_adaptive_disabled: bool = False
     settle_raw_dump: str | None = None
     settle_raw_at: float = 0.0
+    normal_click_failed: bool = False
+    no_normal_tree_match: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,7 +443,13 @@ class Agent:
             overlap_threshold=settings.overlap_threshold,
             always_send_full=settings.always_send_full_tree,
         )
-        self._executor = ActionExecutor(device, self._tracker, self._cooperative_sleep)
+        self._executor = ActionExecutor(
+            device,
+            self._tracker,
+            self._cooperative_sleep,
+            app_resolver_enabled=settings.app_resolver_enabled,
+            tap_xy_block_on_launcher=settings.tap_xy_block_on_launcher,
+        )
         self._planner_prompt = build_planner_prompt()
         self._last_run: RunCapture | None = None
         self._run_store = RunStore(settings.records_dir)
@@ -955,10 +1051,12 @@ class Agent:
         self._refresh_agent_prompt()
 
     def _refresh_agent_prompt(self) -> None:
+        names = getattr(self._device, "installed_app_names", ())
         self._agent_prompt = build_agent_prompt(
             self._settings.stuck_threshold,
             vision=self._vision_enabled,
             plan_streaming=self._streaming_prompt_enabled,
+            installed_app_names=names if self._settings.app_resolver_enabled else (),
         )
 
     def _log_vision_summary(self) -> None:
@@ -1819,6 +1917,37 @@ class Agent:
         if action.name == "confirm":
             return self._handle_confirm(ctx, action, step)
 
+        if action.name == "tap_xy" and self._settings.tap_xy_require_normal_click_fallback:
+            try:
+                launcher = (
+                    callable(getattr(self._device, "is_launcher_screen", None))
+                    and self._device.is_launcher_screen()
+                )
+            except (DeviceError, AttributeError):
+                launcher = False
+            no_tree_match = screen.element_count < self._settings.vision_min_elements
+            ctx.no_normal_tree_match = ctx.no_normal_tree_match or no_tree_match
+            allowed, reason = tap_xy_fallback_allowed(
+                vision_enabled=self._vision_enabled,
+                tree_element_count=screen.element_count,
+                vision_min_elements=self._settings.vision_min_elements,
+                is_launcher=launcher,
+                normal_click_failed=ctx.normal_click_failed,
+                no_tree_match=ctx.no_normal_tree_match,
+            )
+            logger.info("[EXECUTOR] %s.", reason)
+            if not allowed:
+                detail = reason + ". Use a normal click from the UI tree, launch_app, or go home."
+                ctx.history.append(f"{len(ctx.history) + 1}. {action.signature} -> FAILED: {detail}")
+                self._capture_action_step(
+                    ctx, action, screen, step, False, detail,
+                    {"tap_xy_guard": True}, None, step_started,
+                )
+                failure = self._fail_or_retry(ctx, "The tap_xy fallback was blocked", RuntimeError(detail))
+                if failure is not None:
+                    return RunResult(failure.status, step, failure.message)
+                return None
+
         if (
             action.name == "click"
             and ctx.unchanged_click_signature is not None
@@ -1904,6 +2033,8 @@ class Agent:
             if node is not None and node.password:
                 ctx.password_type_targeted = True
         captured_step = record_step(action, self._tracker)
+        tap_before_package = screen.package
+        tap_before_digest = screen.digest
         result = self._executor.execute(action, screenshot=ctx.last_screenshot)
         if ctx.event_hook is not None:
             result_node = self._tracker.find(action.target) if action.target else None
@@ -1929,6 +2060,72 @@ class Agent:
         ctx.history.append(
             f"{len(ctx.history) + 1}. {action.signature} -> {verdict}: {result.detail}"
         )
+
+        if action.name != "take_screenshot":
+            ctx.last_screenshot = None
+            ctx.last_screenshot_action_count = ctx.device_action_count
+
+        if action.name == "click" and not result.ok:
+            ctx.normal_click_failed = True
+            ctx.no_normal_tree_match = True
+
+        if action.name == "tap_xy" and result.ok and self._settings.post_tap_verify:
+            self._cooperative_sleep(0.3)
+            try:
+                after_xml = self._device.dump_ui()
+                after_screen = self._tracker.update(after_xml)
+            except (DeviceError, ScreenError) as exc:
+                detail = f"Post-tap verification could not read the screen: {exc}"
+                ctx.errors += 1
+                ctx.history.append(f"{len(ctx.history) + 1}. tap_xy -> FAILED: {detail}")
+                logger.warning(detail)
+                self._capture_action_step(
+                    ctx, action, screen, step, False, detail,
+                    {"post_tap_verify": True}, None, step_started,
+                )
+                return RunResult(RunStatus.FAILED, step, detail)
+
+            unexpected_launcher = False
+            try:
+                unexpected_launcher = (
+                    callable(getattr(self._device, "is_launcher_screen", None))
+                    and self._device.is_launcher_screen()
+                    and after_screen.package != tap_before_package
+                )
+            except (DeviceError, AttributeError):
+                unexpected_launcher = False
+            unexpected_package = bool(
+                after_screen.package
+                and tap_before_package
+                and after_screen.package != tap_before_package
+            )
+            if unexpected_launcher or unexpected_package:
+                detail = (
+                    "Post-tap verification found an unexpected app/screen "
+                    f"(before={tap_before_package or 'unknown'}, "
+                    f"after={after_screen.package or 'unknown'}). "
+                    "Going back and counting tap_xy as failed."
+                )
+                logger.warning(detail)
+                try:
+                    self._device.press("back")
+                except DeviceError as exc:
+                    logger.warning("Could not go back after unexpected tap: %s", exc)
+                ctx.errors += 1
+                ctx.history.append(f"{len(ctx.history) + 1}. tap_xy -> FAILED: {detail}")
+                self._capture_action_step(
+                    ctx, action, screen, step, False, detail,
+                    {
+                        "post_tap_verify": True,
+                        "before_package": tap_before_package,
+                        "after_package": after_screen.package,
+                        "before_digest": tap_before_digest,
+                        "after_digest": after_screen.digest,
+                    },
+                    None,
+                    step_started,
+                )
+                return RunResult(RunStatus.FAILED, step, detail)
 
         guards: dict[str, Any] = {"risky_confirmed": risky_confirmed}
 
@@ -2287,4 +2484,5 @@ class Agent:
             action,
             plan_step=plan_text,
             user_approved=ctx.user_approved,
+            user_task=ctx.goal,
         )

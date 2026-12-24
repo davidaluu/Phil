@@ -140,6 +140,88 @@ def test_tap_xy_rejects_missing_screenshot_and_out_of_bounds():
     assert device.taps == []
 
 
+def test_launcher_guard_rejects_tap_xy():
+    executor, device = make_executor()
+    executor._tap_xy_block_on_launcher = True
+    device.is_launcher_screen = lambda: True
+    screenshot = Screenshot(b"jpeg", "image/jpeg", 100, 200, 200, 400, 2, 2)
+
+    result = executor.execute(Action(name="tap_xy", x=10, y=10), screenshot=screenshot)
+
+    assert not result.ok
+    assert "launcher" in result.detail.lower()
+    assert "launch_app" in result.detail
+    assert device.taps == []
+
+
+def test_launch_app_resolves_name_and_verifies_foreground():
+    executor, device = make_executor()
+    device.installed_app_lookup = {"WhatsApp": "com.whatsapp"}
+    device.resolve_app = lambda name: "com.whatsapp" if name in {"WhatsApp", "whats app"} else None
+    device.foreground_package = lambda: "com.whatsapp"
+
+    result = executor.execute(Action(name="launch_app", package="WhatsApp"))
+
+    assert result.ok
+    assert device.launched == ["com.whatsapp"]
+
+
+def test_launch_app_rejects_ambiguous_or_unknown_name():
+    executor, device = make_executor()
+    device.installed_app_lookup = {"App": "com.one", "App ": "com.two"}
+    device.resolve_app = lambda _name: None
+
+    result = executor.execute(Action(name="launch_app", package="App"))
+
+    assert not result.ok
+    assert "not uniquely" in result.detail
+    assert device.launched == []
+
+
+def test_launch_app_known_variant_fallback_after_verification_failure():
+    executor, device = make_executor()
+    device.resolve_known_app = lambda _name: {
+        "name": "Instagram",
+        "nicknames": ["IG"],
+        "packages": ["com.instagram.android", "com.instagram.lite"],
+    }
+    device.is_package_installed = lambda package: True
+    device.foreground = "com.instagram.android"
+
+    def foreground():
+        return device.foreground
+
+    def launch(package):
+        device.launched.append(package)
+        if package == "com.instagram.android":
+            device.foreground = "com.wrong.app"
+        if package == "com.instagram.lite":
+            device.foreground = package
+
+    device.launch_app = launch
+    device.foreground_package = foreground
+
+    result = executor.execute(Action(name="launch_app", package="IG"))
+
+    assert result.ok
+    assert device.launched == ["com.instagram.android", "com.instagram.lite"]
+    assert "known-app" in result.detail
+
+
+def test_launch_app_verification_failure_uses_lookup_then_icon():
+    executor, device = make_executor()
+    device.resolve_known_app = lambda _name: None
+    device.resolve_app = lambda name: "com.lookup.app" if name == "My App" else None
+    device.refresh_installed_apps = lambda **_kwargs: None
+    device.foreground_package = lambda: "com.wrong.app"
+    device.pressed = []
+
+    result = executor.execute(Action(name="launch_app", package="My App"))
+
+    assert not result.ok
+    assert "com.lookup.app" in device.launched
+
+
 def test_tap_xy_rejects_screen_size_change():
     executor, device = make_executor()
     screenshot = Screenshot(b"jpeg", "image/jpeg", 100, 200, 200, 400, 2, 2)
