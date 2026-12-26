@@ -19,6 +19,8 @@ import shlex
 import subprocess
 import time
 import json
+import queue
+import threading
 from pathlib import Path
 from datetime import datetime, timezone
 import hashlib
@@ -40,6 +42,27 @@ _DUMP_TIMEOUT = 25.0
 _DUMP_ATTEMPTS = 3
 _DUMP_RETRY_DELAY = 0.5
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_DEVICE_CALL_TIMEOUT = 10.0
+
+
+def _call_with_timeout(call: Callable[[], Any], timeout: float = _DEVICE_CALL_TIMEOUT) -> Any:
+    result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def invoke() -> None:
+        try:
+            result.put((True, call()))
+        except BaseException as exc:
+            result.put((False, exc))
+
+    thread = threading.Thread(target=invoke, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"Device call timed out after {timeout:.0f}s")
+    ok, value = result.get_nowait()
+    if not ok:
+        raise value
+    return value
 
 
 class DeviceError(RuntimeError):
@@ -316,8 +339,8 @@ class Device:
             )
             return
         try:
-            handle = u2.connect(self._serial)
-            _ = handle.info  # forces the on-phone helper to start; raises if unreachable
+            handle = _call_with_timeout(lambda: u2.connect(self._serial), _DEVICE_CALL_TIMEOUT)
+            _ = _call_with_timeout(lambda: getattr(handle, "info"), _DEVICE_CALL_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
             logger.warning(
                 "Could not start uiautomator2 (%s); falling back to plain ADB, which is slower. "
@@ -332,7 +355,7 @@ class Device:
         if self._u2 is None:
             return False, None
         try:
-            return True, call(self._u2)
+            return True, _call_with_timeout(lambda: call(self._u2), _DEVICE_CALL_TIMEOUT)
         except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
             logger.warning(
                 "uiautomator2 %s failed (%s); switching to plain ADB for this session.",
@@ -369,14 +392,14 @@ class Device:
             try:
                 window_size = getattr(self._u2, "window_size", None)
                 if callable(window_size):
-                    size = window_size()
+                    size = _call_with_timeout(window_size, _DEVICE_CALL_TIMEOUT)
                     if isinstance(size, (tuple, list)) and len(size) == 2:
                         width, height = int(size[0]), int(size[1])
                         if width > 0 and height > 0:
                             return width, height
                 info = getattr(self._u2, "info", None)
                 if callable(info):
-                    info = info()
+                    info = _call_with_timeout(info, _DEVICE_CALL_TIMEOUT)
                 if isinstance(info, dict):
                     width = int(info.get("displayWidth", 0))
                     height = int(info.get("displayHeight", 0))
@@ -515,7 +538,7 @@ class Device:
         if age.total_seconds() < 0 or age.total_seconds() > self._app_cache_days * 86400:
             return False
         apps = raw.get("apps")
-        if not isinstance(apps, list):
+        if not isinstance(apps, list) or not apps:
             return False
         lookup: dict[str, str] = {}
         activities: dict[str, str] = {}
@@ -535,6 +558,8 @@ class Device:
         return bool(lookup)
 
     def _save_app_cache(self) -> None:
+        if not self._installed_apps:
+            return
         path = self._app_cache_path()
         apps = [
             {
@@ -569,13 +594,13 @@ class Device:
                 packages: list[str] = []
                 app_list = getattr(self._u2, "app_list", None)
                 if callable(app_list):
-                    result = app_list("user")
+                    result = _call_with_timeout(lambda: app_list("user"), _DEVICE_CALL_TIMEOUT)
                     if isinstance(result, dict):
                         packages = [str(package) for package in result]
                     elif isinstance(result, (list, tuple, set)):
                         packages = [str(package) for package in result]
                 if not packages:
-                    result = app_list() if callable(app_list) else None
+                    result = _call_with_timeout(app_list, _DEVICE_CALL_TIMEOUT) if callable(app_list) else None
                     if isinstance(result, dict):
                         packages = [str(package) for package in result]
                     elif isinstance(result, (list, tuple, set)):
@@ -589,7 +614,7 @@ class Device:
                     label = ""
                     if callable(app_info):
                         try:
-                            info = app_info(package)
+                            info = _call_with_timeout(lambda: app_info(package), _DEVICE_CALL_TIMEOUT)
                             if isinstance(info, dict):
                                 label = str(info.get("name") or info.get("label") or "")
                         except Exception:  # noqa: BLE001
@@ -638,7 +663,7 @@ class Device:
             try:
                 app_current = getattr(self._u2, "app_current", None)
                 if callable(app_current):
-                    current = app_current()
+                    current = _call_with_timeout(app_current, _DEVICE_CALL_TIMEOUT)
                     if isinstance(current, dict):
                         package = str(current.get("package") or "")
                         if package:
@@ -684,6 +709,30 @@ class Device:
         foreground = self.foreground_package()
         home = self.default_home_package()
         return bool(foreground and home and foreground == home)
+
+    def is_screen_unlocked(self) -> bool:
+        """Return whether the Android keyguard is unlocked and the screen is awake."""
+        try:
+            output = self._adb(
+                "shell",
+                "dumpsys",
+                "window",
+            )
+        except DeviceError:
+            return False
+        lower = output.casefold()
+        lock_indicators = (
+            "mshowinglockscreen=true",
+            "mdreaminglockscreen=true",
+            "minputrestricted=true",
+            "isstatusbarkeyguard=true",
+        )
+        if any(indicator in lower.replace(" ", "") for indicator in lock_indicators):
+            return False
+        compact = lower.replace(" ", "")
+        if "mscreenonfully=false" in compact or "mawake=false" in compact:
+            return False
+        return True
 
     def screenshot_via_adb(self) -> bytes:
         """Capture a PNG directly from ADB, without using the optional screen backend."""

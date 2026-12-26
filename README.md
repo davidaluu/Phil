@@ -127,6 +127,12 @@ Type a task and press Enter. When it finishes, you get a new `Task>` prompt. Typ
 
 At the `Task>` prompt, type `emulator` to start and switch to an Android virtual device. Use `emulator <name>` to select a specific AVD directly; type `phone` to switch back to the real phone. Set `EMULATOR_PATH` in `.env` when the emulator executable is outside your Android SDK.
 
+When Phil starts an emulator, it always launches headlessly with `-no-window
+-no-audio -no-boot-anim` and pins every ADB command to that emulator serial.
+Set `EMULATOR_BOOT_TIMEOUT` in `.env` to change the boot wait (default: 180
+seconds). If booting fails, Phil wakes the device, retries once with
+`-no-snapshot-load`, and shuts down only an emulator that Phil started.
+
 ### One-shot mode
 
 ```bash
@@ -776,6 +782,35 @@ CHANGED elements:
 `APP_HINTS` holds short, concrete lessons for specific apps (for example the WhatsApp resource ids). They are appended to both prompts. Add your own there.
 
 ---
+
+## Slash commands and scheduled tasks
+
+The interactive terminal and Telegram use slash commands. Plain text is always a
+phone task, even when it begins with a command-like word. Available terminal
+commands include `/save`, `/list`, `/run`, `/delete`, `/emulator`, `/phone`,
+`/schedule`, `/help`, `/print-log`, and `/exit`; Telegram uses `/help`,
+`/status`, `/devices`, `/stop`, `/list`, `/run`, `/save`, `/delete`, `/schedule`,
+`/pair`, `/paired`, `/revoke`, `/unpair`, and `/screenshot`.
+
+`/schedule` asks for the task, AM/PM time, frequency, and Phone or Emulator,
+then confirms the first and last run before saving it. Use `/schedule list` and
+`/schedule delete <number> [number ...]` to delete several tasks, or
+`/schedule delete all` to delete every task after confirmation. On macOS, the first scheduled task
+also installs a private `launchd` LaunchAgent in `~/Library/LaunchAgents` that
+checks for due work every 60 seconds. Scheduled state is stored in
+`~/.phil/scheduled_tasks.json`, and LaunchAgent logs are in `~/.phil/scheduled-launchd.log`.
+
+Scheduled emulator runs use the same headless boot, serial pinning, wake, cold-
+boot retry, timeout report, and cleanup behavior. To test it manually:
+
+```bash
+EMULATOR_BOOT_TIMEOUT=180 python main.py "open Chrome"
+# At the interactive prompt:
+emulator
+```
+
+Then verify `adb devices` shows the emulator serial as `device`, and stop only
+the emulator started by Phil with `adb -s <serial> emu kill` if needed.
 
 ## Development and tests
 

@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
@@ -44,7 +45,7 @@ EXIT_CONFIG = 2
 EXIT_DEVICE = 3
 EXIT_INTERRUPTED = 130
 
-_EXIT_WORDS = frozenset({"exit", "quit", "q", ":q"})
+_EXIT_WORDS = frozenset({"/exit", "/quit", "/q"})
 
 logger = logging.getLogger("phil.main")
 
@@ -116,6 +117,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--live-self-test",
         action="store_true",
         help="Run a harmless 60-second GPT-Live protocol self-test.",
+    )
+    parser.add_argument(
+        "--scheduled-run",
+        action="store_true",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--doctor",
@@ -238,10 +244,14 @@ def _run_task(
     success = False
     try:
         try:
-            if shortcut:
-                result = agent.run_shortcut(shortcut, should_stop=should_stop)
-            else:
-                result = agent.run(task, should_stop=should_stop)
+            from phil.scheduled_tasks import run_process_lock
+            with run_process_lock() as acquired:
+                if not acquired:
+                    result = RunResult(RunStatus.FAILED, 0, "Another Phil task is already controlling the device.")
+                elif shortcut:
+                    result = agent.run_shortcut(shortcut, should_stop=should_stop)
+                else:
+                    result = agent.run(task, should_stop=should_stop)
         except KeyboardInterrupt:
             logger.warning("Interrupted by user.")
             result = RunResult(RunStatus.ABORTED, 0, "Interrupted by user.")
@@ -325,20 +335,144 @@ def _delete_shortcut(
     return True
 
 
+def _task_command_help() -> str:
+    return (
+        "Commands:\n"
+        "  /save <name>\n"
+        "  /list\n"
+        "  /run <name|number>\n"
+        "  /delete <name|number>\n"
+        "  /emulator [name]\n"
+        "  /phone\n"
+        "  /schedule [list|delete <number> [number ...]|delete all]\n"
+        "  /print-log [1-6]\n"
+        "  /examples-report\n"
+        "  /help\n"
+        "  /exit"
+    )
+
+
+def _schedule_wizard(settings: Settings) -> None:
+    from phil.scheduled_tasks import (
+        ScheduleError,
+        add_task,
+        ensure_launchagent_from_settings,
+        format_time,
+        load_tasks,
+        parse_time,
+        parse_time_ampm,
+    )
+    try:
+        from phil.telegram_bot import PairingStore
+        pairings = PairingStore(
+            settings.telegram_state_file,
+            settings.telegram_pair_expiry_days,
+        ).list()
+        if not pairings:
+            print("Warning: no Telegram devices are paired; scheduled reports will be saved privately.")
+    except Exception:
+        print("Warning: Telegram pairing status could not be checked; scheduled reports may be unavailable.")
+    try:
+        task = input("Task? ").strip()
+        if not task:
+            print("Schedule cancelled: no task.")
+            return
+
+        time_raw = input("Time? (for example 8am or 8:20am) ").strip()
+        try:
+            scheduled, time_code = parse_time(time_raw)
+        except ScheduleError as exc:
+            if str(exc) != "AMPM_REQUIRED":
+                print(f"Schedule cancelled: {exc}")
+                return
+            ampm = input("AM or PM? ").strip()
+            if ampm.lower() not in {"am", "pm", "a.m.", "p.m."}:
+                print("Schedule cancelled: answer AM or PM.")
+                return
+            ampm = "pm" if ampm.lower().startswith("p") else "am"
+            try:
+                scheduled, time_code = parse_time_ampm(time_raw, ampm)
+            except ScheduleError as exc:
+                print(f"Schedule cancelled: {exc}")
+                return
+
+        print(
+            "How often?\n"
+            "  1. Once\n"
+            "  2. Every day\n"
+            "  3. For 7 days\n"
+            "  4. For 30 days\n"
+            "  5. Number of days I choose"
+        )
+        choice = input("Choose 1-5? ").strip()
+        if choice == "1":
+            frequency = "once"
+            last_run = scheduled
+        elif choice == "2":
+            frequency = "daily"
+            last_run = None
+        elif choice == "3":
+            frequency = "days:7"
+            last_run = scheduled + timedelta(days=6)
+        elif choice == "4":
+            frequency = "days:30"
+            last_run = scheduled + timedelta(days=29)
+        elif choice == "5":
+            count_raw = input("How many days? ").strip()
+            try:
+                count = int(count_raw)
+            except ValueError:
+                print("Schedule cancelled: enter a whole number.")
+                return
+            if count < 1 or count > 365:
+                print("Schedule cancelled: choose from 1 to 365 days.")
+                return
+            frequency = f"days:{count}"
+            last_run = scheduled + timedelta(days=count - 1)
+        else:
+            print("Schedule cancelled: choose 1, 2, 3, 4, or 5.")
+            return
+
+        print("Device?\n  1. Phone\n  2. Emulator")
+        device_choice = input("Choose 1-2? ").strip()
+        if device_choice == "1":
+            device = "phone"
+        elif device_choice == "2":
+            device = "emulator"
+        else:
+            print("Schedule cancelled: choose Phone or Emulator.")
+            return
+
+        first_text = scheduled.strftime("%a %b %d, %Y at %I:%M %p")
+        if last_run is None:
+            last_text = "no end date"
+        else:
+            last_text = last_run.strftime("%a %b %d, %Y at %I:%M %p")
+        print(
+            f"\nSummary\n"
+            f"Task: {task}\n"
+            f"Time: {format_time(time_code)}\n"
+            f"Frequency: {'Once' if frequency == 'once' else 'Every day' if frequency == 'daily' else frequency.replace('days:', 'For ') + ' days'}\n"
+            f"Device: {'Phone' if device == 'phone' else 'Emulator'}\n"
+            f"First run: {first_text}\n"
+            f"Last run: {last_text}"
+        )
+        answer = input("Confirm? [y/N] ").strip().lower()
+        if answer not in {"y", "yes"}:
+            print("Schedule cancelled.")
+            return
+        item = add_task(task, scheduled, last_run, frequency, device)
+        if ensure_launchagent_from_settings(settings):
+            print(f"Scheduled task #{len(load_tasks())}: {item['task']}")
+        else:
+            print("Task saved, but automatic launchd installation failed. macOS scheduled runs require launchd.")
+    except (EOFError, KeyboardInterrupt):
+        print("\nSchedule cancelled.")
+
+
 def _find_emulator() -> str | None:
-    configured = os.environ.get("EMULATOR_PATH", "").strip()
-    candidates: list[Path] = []
-    if configured:
-        candidates.append(Path(configured).expanduser())
-    for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        sdk = os.environ.get(name, "").strip()
-        if sdk:
-            candidates.append(Path(sdk).expanduser() / "emulator" / "emulator")
-    candidates.append(Path.home() / "Library" / "Android" / "sdk" / "emulator" / "emulator")
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    return None
+    from phil.emulator import resolve_emulator_path
+    return resolve_emulator_path(os.environ.get("EMULATOR_PATH", "").strip())
 
 
 def _list_avds(emulator: str) -> list[str]:
@@ -573,6 +707,8 @@ def _manage_telegram_pairings(
 
 
 def _switch_to_emulator(agent: Agent, adb_path: str, argument: str) -> bool:
+    from phil.emulator import boot_emulator, resolve_adb_path
+    adb_path = resolve_adb_path(adb_path)
     emulator = _find_emulator()
     if emulator is None:
         print(
@@ -599,29 +735,15 @@ def _switch_to_emulator(agent: Agent, adb_path: str, argument: str) -> bool:
         if avd_name is None:
             return False
 
-    serial = _running_emulator(adb_path, avd_name)
-    if serial is None:
-        log_path = Path.home() / ".phil" / "emulator.log"
-        log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            with log_path.open("ab", buffering=0) as log:
-                subprocess.Popen(
-                    [emulator, "-avd", avd_name],
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except OSError as exc:
-            print(f"Could not start virtual device '{avd_name}': {exc}")
-            return False
-
     try:
-        serial = serial or _wait_for_emulator(adb_path, avd_name)
+        serial, _started, boot_desc = boot_emulator(
+            adb_path,
+            avd_name,
+            getattr(agent._settings, "emulator_boot_timeout", 180),
+        )
         if serial is None:
-            print(
-                f"Virtual device '{avd_name}' did not finish booting within 180 seconds. "
-                "Check the emulator window or ~/.phil/emulator.log."
-            )
+            print(boot_desc)
+            print("Check ~/.phil/emulator.log.")
             return False
         agent._device.switch_serial(serial)
     except KeyboardInterrupt:
@@ -632,7 +754,7 @@ def _switch_to_emulator(agent: Agent, adb_path: str, argument: str) -> bool:
         return False
 
     agent._tracker.reset()
-    print(f"Emulator ready: {avd_name}")
+    print(boot_desc)
     print(f"Active device: emulator '{avd_name}' ({serial})")
     return True
 
@@ -661,16 +783,10 @@ def _interactive(
         finally:
             runtime.coordinator.release(run)
 
-    help_text = (
-        "Type a task and press Enter. Use 'save <name>', 'list', 'run <name|number>', "
-        "or 'delete <name|number>'. "
+    print(
+        "Type a task and press Enter. Built-in commands start with /; "
+        "use /help to see them. Text starting with a word such as delete is still a task.\n"
     )
-    if runtime is not None:
-        help_text += (
-            "Telegram commands: 'telegram status', 'pair', 'paired', "
-            "'revoke <number|all>'. "
-        )
-    print(help_text + "Type 'exit' to quit. Ctrl+C stops a running task.\n")
     while True:
         try:
             task = input("Task> ").strip()
@@ -690,14 +806,23 @@ def _interactive(
             interrupted_while_stopping = False
         if not task:
             continue
-        if task.lower() in _EXIT_WORDS:
-            return EXIT_OK
+        if not task.startswith("/"):
+            run_task(task)
+            continue
+
         command, _, argument = task.partition(" ")
         argument = argument.strip()
-        if command.lower() == "emulator":
+        command = command.lower()
+
+        if command == "/exit" or command == "/quit" or command == "/q":
+            return EXIT_OK
+        if command == "/help":
+            print(_task_command_help())
+            continue
+        if command == "/emulator":
             _switch_to_emulator(agent, agent._settings.adb_path, argument)
             continue
-        if task.lower() == "phone":
+        if command == "/phone" and not argument:
             if real_serial:
                 try:
                     agent._device.switch_serial(real_serial)
@@ -720,16 +845,16 @@ def _interactive(
                     print(f"Could not switch back to the real phone: {exc}")
             continue
         if runtime is not None:
-            if task.lower() == "telegram status":
+            if command == "/status" and not argument:
                 runtime.print_status()
                 continue
-            if command.lower() == "pair" and not argument:
+            if command == "/pair" and not argument:
                 runtime.create_pairing_code()
                 continue
-            if command.lower() == "paired" and not argument:
+            if command == "/paired" and not argument:
                 runtime.print_pairings()
                 continue
-            if command.lower() == "revoke":
+            if command == "/revoke":
                 if argument:
                     runtime.revoke_terminal(
                         argument, skip_confirmation=skip_revoke_confirmation
@@ -738,25 +863,25 @@ def _interactive(
                     print("Usage: revoke <number|all>")
                 continue
             if (
-                command.lower() == "stop"
+                command == "/stop"
                 and runtime.coordinator.current is not None
                 and runtime.coordinator.current.source == "telegram"
             ):
                 runtime.stop_task()
                 print("Stopping the current Telegram task.")
                 continue
-        if command.lower() == "list" and not argument:
+        if command == "/list" and not argument:
             _show_shortcuts(store)
             continue
-        if command.lower() == "save":
+        if command == "/save":
             if argument:
                 _save_shortcut(agent, store, argument)
             else:
-                print("Usage: save <name>")
+                print("Usage: /save <name>")
             continue
-        if command.lower() == "run":
+        if command == "/run":
             if not argument:
-                print("Usage: run <name|number>")
+                print("Usage: /run <name|number>")
                 continue
             try:
                 shortcut = store.load(argument)
@@ -765,13 +890,52 @@ def _interactive(
                 continue
             run_task(shortcut.goal, shortcut=shortcut)
             continue
-        if command.lower() == "delete":
+        if command == "/delete":
             if argument:
                 _delete_shortcut(store, argument)
             else:
-                print("Usage: delete <name|number>")
+                print("Usage: /delete <name|number>")
             continue
-        if task.lower() == "print log":
+        if command == "/schedule":
+            if not argument:
+                _schedule_wizard(agent._settings)
+            elif argument.lower() == "list":
+                from phil.scheduled_tasks import list_summary
+                print(list_summary())
+            elif argument.lower().startswith("delete"):
+                from phil.scheduled_tasks import ScheduleError, delete_task
+                reference = argument.partition(" ")[2].strip()
+                try:
+                    if not reference:
+                        raise ScheduleError(
+                            "Usage: /schedule delete <number> [number ...] | all"
+                        )
+                    else:
+                        from phil.scheduled_tasks import load_tasks
+                        tasks = load_tasks()
+                        words = reference.split()
+                        if len(words) == 1 and words[0].lower() == "all":
+                            count = len(tasks)
+                            if count == 0:
+                                raise ScheduleError("No scheduled tasks.")
+                            prompt = f"Delete all {count} scheduled tasks? (y/n)"
+                        else:
+                            count = len(set(words))
+                            prompt = f"Delete scheduled task(s) {' '.join(words)}? (y/n)"
+                        answer = input(prompt + " ").strip().lower()
+                        if answer not in {"y", "yes"}:
+                            print("Scheduled tasks were not deleted.")
+                        else:
+                            print(delete_task(reference))
+                except ScheduleError as exc:
+                    print(exc)
+            else:
+                print("Usage: /schedule [list|delete <number> [number ...]|delete all]")
+            continue
+        if command == "/print-log":
+            if argument.isdigit() and int(argument) in FRAME_NAMES:
+                _generate_report(agent._settings, int(argument))
+                continue
             print("Choose a time frame:")
             for number, name in FRAME_NAMES.items():
                 print(f"  {number}. {name}")
@@ -785,7 +949,11 @@ def _interactive(
             else:
                 print("Choose a number from 1 to 6.")
             continue
-        run_task(task)
+        if command == "/examples-report":
+            _generate_report(agent._settings, 1, examples=True)
+            continue
+        print("Unknown slash command.")
+        print(_task_command_help())
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -824,6 +992,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.list_devices
                 or args.list_apps
                 or args.list_shortcuts
+                or args.scheduled_run
                 or args.run_shortcut
                 or args.delete_shortcut
                 or args.print_log
@@ -856,6 +1025,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings.log_file,
         secrets=[settings.api_key, settings.telegram_bot_token or ""],
     )
+    if sys.platform == "darwin" and not args.scheduled_run:
+        from phil.scheduled_tasks import ensure_launchagent_from_settings, load_tasks
+        if any(item.get("status") == "active" for item in load_tasks()):
+            ensure_launchagent_from_settings(settings)
+    if args.scheduled_run:
+        from phil.scheduled_tasks import run_due_tasks
+        return run_due_tasks(settings)
     if forced_telegram_confirmations:
         logger.warning(
             "CONFIRM_RISKY=false is ignored for Telegram; confirmations remain enabled."
@@ -960,8 +1136,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 while True:
                     task = input("Live task> ").strip()
-                    if task.lower() in _EXIT_WORDS:
+                    if task.lower() in {"/exit", "/quit", "/q"}:
                         return EXIT_OK
+                    if task.startswith("/") and task.lower() != "/help":
+                        print(_task_command_help())
+                        continue
+                    if task.lower() == "/help":
+                        print(_task_command_help())
+                        continue
+                    if task.lower() == "/schedule" or task.lower().startswith("/schedule "):
+                        argument = task.partition(" ")[2].strip()
+                        if not argument:
+                            _schedule_wizard(settings)
+                        elif argument.lower() == "list":
+                            from phil.scheduled_tasks import list_summary
+                            print(list_summary())
+                        elif argument.lower().startswith("delete"):
+                            from phil.scheduled_tasks import ScheduleError, delete_task, load_tasks
+                            reference = argument.partition(" ")[2].strip()
+                            try:
+                                if reference:
+                                    words = reference.split()
+                                    tasks = load_tasks()
+                                    if len(words) == 1 and words[0].lower() == "all":
+                                        count = len(tasks)
+                                        if count == 0:
+                                            raise ScheduleError("No scheduled tasks.")
+                                        prompt = f"Delete all {count} scheduled tasks? (y/n)"
+                                    else:
+                                        prompt = f"Delete scheduled task(s) {' '.join(words)}? (y/n)"
+                                    answer = input(prompt + " ").strip().lower()
+                                    if answer not in {"y", "yes"}:
+                                        print("Scheduled tasks were not deleted.")
+                                    else:
+                                        print(delete_task(reference))
+                            except ScheduleError as exc:
+                                print(exc)
+                        else:
+                            print("Usage: /schedule [list|delete <number> [number ...]|delete all]")
+                        continue
                     if task:
                         run_live_session(
                             settings,

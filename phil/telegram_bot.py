@@ -526,6 +526,8 @@ class TelegramRuntime:
         self._runtime_lock = threading.RLock()
         self._confirmations: dict[str, _PendingConfirmation] = {}
         self._buttons: dict[str, _PendingButtonAction] = {}
+        self._schedule_setup: dict[int, dict[str, Any]] = {}
+        self._scheduled_seen: set[str] = set()
 
     def start(self) -> bool:
         self._thread = threading.Thread(
@@ -625,6 +627,7 @@ class TelegramRuntime:
             bootstrap_retries=-1,
             drop_pending_updates=True,
         )
+        self.loop.create_task(self._scheduled_confirmation_loop())
         if me.can_join_groups:
             logger.warning("Allow Groups is enabled for this bot; turn it off in BotFather.")
 
@@ -637,6 +640,39 @@ class TelegramRuntime:
         if self.application.running:
             await self.application.stop()
         await self.application.shutdown()
+
+    async def _scheduled_confirmation_loop(self) -> None:
+        from phil.scheduled_tasks import (
+            CONFIRM_REQUEST_FILE,
+            _atomic_write,
+        )
+        while not self._stop_event.is_set():
+            try:
+                raw = json.loads(CONFIRM_REQUEST_FILE.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                await asyncio.sleep(0.25)
+                continue
+            request_id = str(raw.get("id") or "")
+            task = str(raw.get("task") or "").strip()
+            if request_id and request_id not in self._scheduled_seen and task:
+                self._scheduled_seen.add(request_id)
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "Allow",
+                        callback_data=f"scheduled:{request_id}:allow",
+                    ),
+                    InlineKeyboardButton(
+                        "Deny",
+                        callback_data=f"scheduled:{request_id}:deny",
+                    ),
+                ]])
+                for pairing in self.pairings.list():
+                    await self._send_message(
+                        pairing.chat_id,
+                        f"Scheduled task confirmation\nTask: {task}\nAllow?",
+                        reply_markup=keyboard,
+                    )
+            await asyncio.sleep(0.25)
 
     async def _on_error(self, _update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         error = context.error
@@ -879,6 +915,9 @@ class TelegramRuntime:
         if text is None:
             await self._send_message(chat.id, "I only understand text for now.")
             return
+        if user.id in self._schedule_setup:
+            await self._schedule_wizard_step(user.id, chat.id, text.strip())
+            return
         if text.startswith("/"):
             command, _, argument = text.partition(" ")
             command = command.split("@", 1)[0].lower()
@@ -991,6 +1030,62 @@ class TelegramRuntime:
             await self._send_message(chat.id, self._help_text())
         elif command == "/status":
             await self._send_message(chat.id, await self._status_text())
+        elif command == "/schedule":
+            if argument.lower() == "list":
+                from phil.scheduled_tasks import list_summary
+                await self._send_message(chat.id, list_summary())
+            elif argument.lower().startswith("delete"):
+                from phil.scheduled_tasks import ScheduleError, delete_task
+                reference = argument.partition(" ")[2].strip()
+                try:
+                    if not reference:
+                        raise ScheduleError(
+                            "Usage: /schedule delete <number> [number ...] | all"
+                        )
+                    from phil.scheduled_tasks import load_tasks
+                    tasks = load_tasks()
+                    words = reference.split()
+                    if len(words) == 1 and words[0].lower() == "all":
+                        count = len(tasks)
+                        if count == 0:
+                            raise ScheduleError("No scheduled tasks.")
+                        text = f"Delete all {count} scheduled tasks? (y/n)"
+                    else:
+                        numbers = []
+                        for word in words:
+                            try:
+                                number = int(word)
+                            except ValueError:
+                                raise ScheduleError(
+                                    "Usage: /schedule delete <number> [number ...] | all"
+                                )
+                            if number < 1 or number > len(tasks):
+                                raise ScheduleError("No scheduled task with that number.")
+                            if number not in numbers:
+                                numbers.append(number)
+                        text = (
+                            f"Delete {len(numbers)} scheduled task"
+                            f"{'s' if len(numbers) != 1 else ''}? (y/n)"
+                        )
+                    await self._ask_inline_action(
+                        chat.id,
+                        user.id,
+                        text,
+                        lambda: delete_task(reference),
+                        yes_label="Allow",
+                        no_label="Deny",
+                    )
+                except ScheduleError as exc:
+                    await self._send_message(chat.id, str(exc))
+            else:
+                self._schedule_setup[user.id] = {"step": "task"}
+                if not self.pairings.list():
+                    await self._send_message(chat.id, "Warning: no Telegram devices are paired.")
+                await self._send_message(chat.id, "Task?")
+        elif command == "/paired":
+            await self._send_message(chat.id, self._devices_text(user.id))
+        elif command == "/pair":
+            await self._send_message(chat.id, "Pairing is managed with the one-time code printed in the terminal.")
         elif command == "/devices":
             await self._send_message(chat.id, self._devices_text(user.id))
         elif command == "/stop":
@@ -1035,7 +1130,157 @@ class TelegramRuntime:
                 logger.warning("Phone screenshot failed (%s).", type(exc).__name__)
                 await self._send_message(chat.id, "Could not capture a phone screenshot.")
         else:
-            await self._send_message(chat.id, "Unknown command. Send /help to see commands.")
+            await self._send_message(chat.id, "Unknown slash command.\n" + self._help_text())
+
+    async def _schedule_wizard_step(self, user_id: int, chat_id: int, text: str) -> None:
+        from phil.scheduled_tasks import (
+            ScheduleError,
+            add_task,
+            ensure_launchagent_from_settings,
+            format_time,
+            list_summary,
+            parse_time,
+            parse_time_ampm,
+        )
+        state = self._schedule_setup[user_id]
+        step = state.get("step")
+        if text.lower() in {"cancel", "/cancel"}:
+            self._schedule_setup.pop(user_id, None)
+            await self._send_message(chat_id, "Schedule cancelled.")
+            return
+        if step == "task":
+            if not text:
+                await self._send_message(chat_id, "Task?")
+                return
+            state["task"] = text
+            state["step"] = "time"
+            await self._send_message(chat_id, "Time? (for example 8am or 8:20am)")
+        elif step == "time":
+            try:
+                scheduled, time_code = parse_time(text)
+            except ScheduleError as exc:
+                if str(exc) != "AMPM_REQUIRED":
+                    await self._send_message(chat_id, f"Use a valid time. {exc}")
+                    return
+                state["time_raw"] = text
+                state["step"] = "ampm"
+                await self._send_message(chat_id, "AM or PM?")
+                return
+            state["scheduled"] = scheduled
+            state["time_code"] = time_code
+            state["step"] = "frequency"
+            await self._send_message(
+                chat_id,
+                "How often?\n1 Once\n2 Every day\n3 For 7 days\n4 For 30 days\n5 Number of days I choose",
+            )
+        elif step == "ampm":
+            lowered = text.lower()
+            if lowered not in {"am", "pm", "a.m.", "p.m."}:
+                await self._send_message(chat_id, "AM or PM?")
+                return
+            ampm = "pm" if lowered.startswith("p") else "am"
+            try:
+                scheduled, time_code = parse_time_ampm(state["time_raw"], ampm)
+            except ScheduleError as exc:
+                await self._send_message(chat_id, f"Use a valid time. {exc}")
+                return
+            state["scheduled"] = scheduled
+            state["time_code"] = time_code
+            state["step"] = "frequency"
+            await self._send_message(
+                chat_id,
+                "How often?\n1 Once\n2 Every day\n3 For 7 days\n4 For 30 days\n5 Number of days I choose",
+            )
+        elif step == "frequency":
+            if text == "5":
+                state["step"] = "frequency_days"
+                await self._send_message(chat_id, "How many days? (1-365)")
+                return
+            if text not in {"1", "2", "3", "4"}:
+                await self._send_message(chat_id, "Choose 1, 2, 3, 4, or 5.")
+                return
+            scheduled = state["scheduled"]
+            if text == "1":
+                state["frequency"] = "once"
+                state["last_run"] = scheduled
+            elif text == "2":
+                state["frequency"] = "daily"
+                state["last_run"] = None
+            elif text == "3":
+                state["frequency"] = "days:7"
+                state["last_run"] = scheduled + timedelta(days=6)
+            else:
+                state["frequency"] = "days:30"
+                state["last_run"] = scheduled + timedelta(days=29)
+            state["step"] = "device"
+            await self._send_message(chat_id, "Device?\n1 Phone\n2 Emulator")
+        elif step == "frequency_days":
+            try:
+                count = int(text)
+            except ValueError:
+                await self._send_message(chat_id, "How many days? (1-365)")
+                return
+            if count < 1 or count > 365:
+                await self._send_message(chat_id, "Choose from 1 to 365 days.")
+                return
+            scheduled = state["scheduled"]
+            state["frequency"] = f"days:{count}"
+            state["last_run"] = scheduled + timedelta(days=count - 1)
+            state["step"] = "device"
+            await self._send_message(chat_id, "Device?\n1 Phone\n2 Emulator")
+        elif step == "device":
+            if text not in {"1", "2"}:
+                await self._send_message(chat_id, "Device?\n1 Phone\n2 Emulator")
+                return
+            state["device"] = "phone" if text == "1" else "emulator"
+            state["step"] = "confirm"
+            scheduled = state["scheduled"]
+            last_run = state["last_run"]
+            frequency = state["frequency"]
+            frequency_text = (
+                "Once" if frequency == "once"
+                else "Every day" if frequency == "daily"
+                else f"For {frequency.replace('days:', '')} days"
+            )
+            last_text = (
+                "no end date"
+                if last_run is None
+                else last_run.strftime("%a %b %d, %Y at %I:%M %p")
+            )
+            await self._send_message(
+                chat_id,
+                f"Summary\n"
+                f"Task: {state['task']}\n"
+                f"Time: {format_time(state['time_code'])}\n"
+                f"Frequency: {frequency_text}\n"
+                f"Device: {'Phone' if state['device'] == 'phone' else 'Emulator'}\n"
+                f"First run: {scheduled.strftime('%a %b %d, %Y at %I:%M %p')}\n"
+                f"Last run: {last_text}\n"
+                "Confirm? Reply yes or no.",
+            )
+        elif step == "confirm":
+            if text.lower() not in {"y", "yes", "n", "no"}:
+                await self._send_message(chat_id, "Confirm? Reply yes or no.")
+                return
+            if text.lower() in {"n", "no"}:
+                self._schedule_setup.pop(user_id, None)
+                await self._send_message(chat_id, "Schedule cancelled.")
+                return
+            item = add_task(
+                state["task"],
+                state["scheduled"],
+                state["last_run"],
+                state["frequency"],
+                state["device"],
+            )
+            if ensure_launchagent_from_settings(self.settings):
+                await self._send_message(chat_id, f"Scheduled: {item['task']}")
+            else:
+                await self._send_message(
+                    chat_id,
+                    "Task saved, but automatic launchd installation failed.",
+                )
+            self._schedule_setup.pop(user_id, None)
 
     async def _start_task(
         self,
@@ -1067,6 +1312,7 @@ class TelegramRuntime:
         self, run: _Run, reporter: ProgressReporter, shortcut: Shortcut | None
     ) -> None:
         started = time.monotonic()
+        from phil.scheduled_tasks import run_process_lock
 
         def confirm(message: str) -> bool:
             return self._telegram_confirm(run, reporter.chat_id, message)
@@ -1083,22 +1329,26 @@ class TelegramRuntime:
             )
 
         try:
-            if shortcut is None:
-                result = self.agent.run(
-                    run.goal,
-                    should_stop=run.stop.is_set,
-                    event_hook=reporter.publish,
-                    confirm=confirm,
-                    confirm_action=confirm_action,
-                )
-            else:
-                result = self.agent.run_shortcut(
-                    shortcut,
-                    should_stop=run.stop.is_set,
-                    event_hook=reporter.publish,
-                    confirm=confirm,
-                    confirm_action=confirm_action,
-                )
+            with run_process_lock() as acquired:
+                if not acquired:
+                    from phil.agent import RunResult, RunStatus
+                    result = RunResult(RunStatus.FAILED, 0, "Another Phil task is already controlling the device.")
+                elif shortcut is None:
+                    result = self.agent.run(
+                        run.goal,
+                        should_stop=run.stop.is_set,
+                        event_hook=reporter.publish,
+                        confirm=confirm,
+                        confirm_action=confirm_action,
+                    )
+                else:
+                    result = self.agent.run_shortcut(
+                        shortcut,
+                        should_stop=run.stop.is_set,
+                        event_hook=reporter.publish,
+                        confirm=confirm,
+                        confirm_action=confirm_action,
+                    )
             if self.loop is not None and self.loop.is_running():
                 future = asyncio.run_coroutine_threadsafe(
                     reporter.finish(result, time.monotonic() - started), self.loop
@@ -1239,6 +1489,27 @@ class TelegramRuntime:
         if len(parts) != 3:
             return
         kind, request_id, answer = parts
+        if kind == "scheduled":
+            from phil.scheduled_tasks import CONFIRM_ANSWER_FILE, _atomic_write
+            if self.pairings.authorize_and_touch(user.id, chat.id) is None:
+                return
+            _atomic_write(
+                CONFIRM_ANSWER_FILE,
+                {
+                    "id": request_id,
+                    "allowed": answer == "allow",
+                    "answered_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            await query.answer()
+            message = getattr(query, "message", None)
+            if message is not None:
+                await self._edit_confirmation(
+                    chat.id,
+                    message.message_id,
+                    "Allowed" if answer == "allow" else "Denied",
+                )
+            return
         if kind == "confirm":
             with self._runtime_lock:
                 pending = self._confirmations.get(request_id)
@@ -1265,7 +1536,7 @@ class TelegramRuntime:
                 self._buttons.pop(request_id, None)
             await query.answer()
             if answer != "yes":
-                await self._edit_message(chat.id, pending_action.message_id, "Cancelled")
+                await self._edit_message(chat.id, pending_action.message_id, "Denied")
                 return
             result = pending_action.callback()
             await self._edit_message(chat.id, pending_action.message_id, result)
@@ -1276,12 +1547,15 @@ class TelegramRuntime:
         user_id: int,
         text: str,
         callback: Callable[[], str],
+        *,
+        yes_label: str = "Yes",
+        no_label: str = "Cancel",
     ) -> None:
         request_id = secrets.token_urlsafe(9)
         markup = InlineKeyboardMarkup(
             [[
-                InlineKeyboardButton("Yes", callback_data=f"button:{request_id}:yes"),
-                InlineKeyboardButton("Cancel", callback_data=f"button:{request_id}:no"),
+                InlineKeyboardButton(yes_label, callback_data=f"button:{request_id}:yes"),
+                InlineKeyboardButton(no_label, callback_data=f"button:{request_id}:no"),
             ]]
         )
         message = await self._send_message(chat_id, text, reply_markup=markup)
@@ -1473,6 +1747,9 @@ class TelegramRuntime:
         return (
             "Phil on Telegram\n"
             "Send plain text to start a phone task.\n"
+            "/help — show commands\n"
+            "/pair — pair this account using the terminal code\n"
+            "/paired — paired Telegram accounts\n"
             "/status — phone and task status\n"
             "/devices — paired Telegram accounts\n"
             "/stop — stop the current task\n"
@@ -1480,6 +1757,7 @@ class TelegramRuntime:
             "/run <number|name> — replay a shortcut\n"
             "/save <name> — save the last completed run\n"
             "/delete <number|name> — delete a shortcut\n"
+            "/schedule [list|delete <number> [number ...]|delete all] — schedule a task\n"
             "/revoke <number|all> — revoke a paired device\n"
             "/unpair — revoke this device\n"
             "/screenshot — take a screenshot (if enabled)"
