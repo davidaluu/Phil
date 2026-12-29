@@ -158,12 +158,13 @@ def next_after(current: datetime, frequency: str) -> datetime | None:
 
 
 def add_task(task: str, first_run: datetime, last_run: datetime | None,
-             frequency: str, device: str) -> dict[str, Any]:
+             frequency: str, device: str, avd: str | None = None) -> dict[str, Any]:
     task_id = secrets.token_hex(8)
     item = {
         "id": task_id,
         "task": task.strip(),
         "device": device,
+        "avd": avd,
         "frequency": frequency,
         "time": first_run.strftime("%H:%M"),
         "first_run": first_run.isoformat(),
@@ -190,10 +191,16 @@ def list_summary() -> str:
             next_text = next_run.strftime("%a %b %d, %I:%M %p")
         except (KeyError, TypeError, ValueError):
             next_text = "invalid time"
-        lines.append(
-            f"{number}. {item['task']} — {next_text} — "
-            f"{item.get('device', 'phone')}"
-        )
+        device_text = str(item.get("device", "phone"))
+        if "avd" in item:
+            avd_name = item.get("avd")
+        else:
+            avd_name = os.environ.get("DEFAULT_AVD", "").strip() or None
+        if avd_name:
+            device_text += f" (AVD: {avd_name})"
+        elif item.get("device") == "emulator":
+            device_text += " (AVD: not saved)"
+        lines.append(f"{number}. {item['task']} — {next_text} — {device_text}")
     return "\n".join(lines)
 
 
@@ -348,11 +355,15 @@ def _pairings(settings: Settings) -> list[Any]:
 
 
 def report_text(report: Mapping[str, Any]) -> str:
+    device = str(report.get("device", "phone"))
+    avd = report.get("avd")
+    if isinstance(avd, str) and avd.strip():
+        device += f" (AVD: {avd.strip()})"
     text = (
         f"Scheduled task report\n"
         f"Task: {report.get('task', '')}\n"
         f"Time: {format_time(str(report.get('time', '12:00')))}\n"
-        f"Device: {report.get('device', 'phone')}\n"
+        f"Device: {device}\n"
         f"Result: {report.get('status', 'failed')}\n"
         f"Why: {report.get('why', 'Unknown reason')}"
     )
@@ -433,6 +444,11 @@ def request_confirmation(task: str, timeout_seconds: float = 300.0) -> bool:
 
 def _find_emulator() -> str | None:
     return resolve_emulator_path(os.environ.get("EMULATOR_PATH", "").strip())
+
+
+def available_avds() -> list[str]:
+    emulator = _find_emulator()
+    return _list_avds(emulator) if emulator else []
 
 
 def _list_avds(emulator: str) -> list[str]:
@@ -540,14 +556,34 @@ def _wait_for_device_ready(adb: str, serial: str, timeout_seconds: float = 60) -
     return False
 
 
-def _start_emulator(adb: str, boot_timeout: float = 180) -> tuple[Device | None, str | None, str]:
+def _wait_for_screen_read(device: Device, timeout_seconds: float = 120) -> tuple[bool, str]:
+    from phil.screen import parse_hierarchy
+
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "no screen read yet"
+    while time.monotonic() < deadline:
+        try:
+            if device.backend == "adb":
+                logger.info("Retrying uiautomator2 before the scheduled screen-read attempt.")
+                device.retry_uiautomator2()
+            xml = device.dump_ui()
+            parse_hierarchy(xml)
+            logger.info(
+                "Scheduled run stage=screen-ready backend=%s",
+                device.backend,
+            )
+            return True, "Screen read succeeded"
+        except Exception as exc:  # noqa: BLE001 - third-party and XML read failures vary
+            last_error = str(exc)
+            logger.info("Waiting for a valid screen read: %s", last_error)
+        time.sleep(1)
+    return False, f"Emulator did not produce a valid screen read after {timeout_seconds:.0f}s: {last_error}"
+
+
+def _start_emulator(adb: str, avd_name: str, boot_timeout: float = 180) -> tuple[Device | None, str | None, str]:
     emulator = _find_emulator()
     if emulator is None:
         return None, None, "The emulator executable was not found."
-    avds = _list_avds(emulator)
-    if not avds:
-        return None, None, "No Android emulator AVD is configured."
-    avd_name = avds[0]
     serial, started, boot_desc = boot_emulator(adb, avd_name, boot_timeout)
     if serial is None:
         return None, None, boot_desc
@@ -572,7 +608,24 @@ def _start_emulator(adb: str, boot_timeout: float = 180) -> tuple[Device | None,
         if started:
             subprocess.run([adb, "-s", serial, "emu", "kill"], capture_output=True, timeout=10, check=False)
         return None, None, f"Could not connect to emulator '{avd_name}': {exc}"
+    screen_ready, screen_error = _wait_for_screen_read(device)
+    if not screen_ready:
+        if started:
+            subprocess.run([adb, "-s", serial, "emu", "kill"], capture_output=True, timeout=10, check=False)
+        return None, None, screen_error
     return device, serial if started else None, boot_desc
+
+
+def _resolve_avd(item: Mapping[str, Any], settings: Settings) -> tuple[str | None, str | None]:
+    if "avd" in item:
+        avd_name = item.get("avd")
+        if isinstance(avd_name, str) and avd_name.strip():
+            return avd_name.strip(), None
+        return None, "No AVD was saved with this scheduled task."
+    default_avd = settings.default_avd
+    if isinstance(default_avd, str) and default_avd.strip():
+        return default_avd.strip(), None
+    return None, "This old scheduled task has no saved AVD. Set DEFAULT_AVD in .env."
 
 
 def _phone_is_ready(adb: str) -> tuple[str | None, str | None]:
@@ -762,8 +815,20 @@ def run_due_tasks(settings: Settings) -> int:
                         fallback = True
                         why = error or "The phone is unavailable."
                         logger.info("Scheduled run stage=start-emulator fallback")
+                        avd_name, avd_error = _resolve_avd(item, settings)
+                        if avd_error:
+                            result_status = "failed"
+                            result_why = f"{why} Emulator fallback failed: {avd_error}"
+                            runs[run_key] = "failed"
+                            enqueue_report({
+                                "task": item["task"], "time": item["time"],
+                                "device": "emulator", "avd": None,
+                                "status": result_status, "why": result_why,
+                            })
+                            _advance_task(item, scheduled)
+                            continue
                         device, started_emulator_serial, emulator_desc = _start_emulator(
-                            adb, settings.emulator_boot_timeout
+                            adb, avd_name, settings.emulator_boot_timeout
                         )
                         if device is None:
                             result_status = "failed"
@@ -773,6 +838,7 @@ def run_due_tasks(settings: Settings) -> int:
                                 "task": item["task"],
                                 "time": item["time"],
                                 "device": "emulator",
+                                "avd": avd_name,
                                 "status": result_status,
                                 "why": result_why,
                             })
@@ -792,8 +858,18 @@ def run_due_tasks(settings: Settings) -> int:
                         device.connect()
                 else:
                     logger.info("Scheduled run stage=start-emulator")
+                    avd_name, avd_error = _resolve_avd(item, settings)
+                    if avd_error:
+                        runs[run_key] = "failed"
+                        enqueue_report({
+                            "task": item["task"], "time": item["time"],
+                            "device": "emulator", "avd": None,
+                            "status": "failed", "why": avd_error,
+                        })
+                        _advance_task(item, scheduled)
+                        continue
                     device, started_emulator_serial, emulator_desc = _start_emulator(
-                        adb, settings.emulator_boot_timeout
+                        adb, avd_name, settings.emulator_boot_timeout
                     )
                     if device is None:
                         runs[run_key] = "failed"
@@ -801,6 +877,7 @@ def run_due_tasks(settings: Settings) -> int:
                             "task": item["task"],
                             "time": item["time"],
                             "device": "emulator",
+                            "avd": avd_name,
                             "status": "failed",
                             "why": emulator_desc,
                         })
@@ -815,6 +892,7 @@ def run_due_tasks(settings: Settings) -> int:
                         "task": item["task"],
                         "time": item["time"],
                         "device": "emulator" if item["device"] == "emulator" or fallback else "phone",
+                        "avd": avd_name if item["device"] == "emulator" or fallback else None,
                         "status": "failed",
                         "why": app_error,
                     })
@@ -822,6 +900,7 @@ def run_due_tasks(settings: Settings) -> int:
                     continue
 
                 device_name = "emulator" if item["device"] == "emulator" or fallback else "phone"
+                report_avd = avd_name if item["device"] == "emulator" or fallback else None
                 result_status = "failed"
                 result_why = "The Phil run could not complete."
                 logger.info("Scheduled run stage=process-lock")
@@ -831,15 +910,20 @@ def run_due_tasks(settings: Settings) -> int:
                         logger.info("Scheduled run stage=queued-busy")
                         continue
                     logger.info("Scheduled run stage=agent-run")
+                    confirm = lambda _message: request_confirmation(item["task"])
                     agent = Agent(
                         device,
                         ModelClient(settings),
                         settings,
-                        confirm=lambda _message: request_confirmation(item["task"]),
-                        confirm_action=lambda _message, _action, _password: request_confirmation(item["task"]),
+                        confirm=confirm,
                     )
                     try:
-                        result = agent.run(item["task"], should_stop=lambda: False)
+                        result = agent.run(
+                            item["task"],
+                            should_stop=lambda: False,
+                            confirm=confirm,
+                            confirm_action=lambda _message, _action, _password: request_confirmation(item["task"]),
+                        )
                         result_status = "success" if result.success else "failed"
                         result_why = result.message or ("Completed" if result.success else "Unknown failure")
                         runs[run_key] = result_status
@@ -855,6 +939,7 @@ def run_due_tasks(settings: Settings) -> int:
                     "task": item["task"],
                     "time": item["time"],
                     "device": device_name,
+                    "avd": report_avd,
                     "status": result_status,
                     "why": result_why[:500],
                 })
@@ -884,6 +969,7 @@ def run_due_tasks(settings: Settings) -> int:
                 "task": current_item["task"],
                 "time": current_item["time"],
                 "device": current_item["device"],
+                "avd": current_item.get("avd"),
                 "status": "failed",
                 "why": failure,
             })

@@ -43,6 +43,8 @@ _DUMP_ATTEMPTS = 3
 _DUMP_RETRY_DELAY = 0.5
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _DEVICE_CALL_TIMEOUT = 10.0
+_DEVICE_DUMP_TIMEOUT = 30.0
+_UIAUTOMATOR2_START_TIMEOUT = 90.0
 
 
 def _call_with_timeout(call: Callable[[], Any], timeout: float = _DEVICE_CALL_TIMEOUT) -> Any:
@@ -338,36 +340,157 @@ class Device:
                 "Run `phil doctor` to check your setup."
             )
             return
-        try:
-            handle = _call_with_timeout(lambda: u2.connect(self._serial), _DEVICE_CALL_TIMEOUT)
-            _ = _call_with_timeout(lambda: getattr(handle, "info"), _DEVICE_CALL_TIMEOUT)
-        except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
-            logger.warning(
-                "Could not start uiautomator2 (%s); falling back to plain ADB, which is slower. "
-                "Run `phil doctor` to check your setup.",
-                exc,
-            )
-            return
-        self._u2 = handle
+        last_error: Exception | None = None
+        for attempt in (1, 2):
+            try:
+                handle = _call_with_timeout(
+                    lambda: u2.connect(self._serial),
+                    _UIAUTOMATOR2_START_TIMEOUT,
+                )
+                _ = _call_with_timeout(
+                    lambda: getattr(handle, "info"),
+                    _UIAUTOMATOR2_START_TIMEOUT,
+                )
+            except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
+                last_error = exc
+                logger.warning(
+                    "Could not start uiautomator2 (attempt %d/2): %s",
+                    attempt,
+                    exc,
+                )
+                if attempt == 1:
+                    try:
+                        self._stop_uiautomator2_on_device()
+                    except DeviceError as stop_exc:
+                        logger.warning("Could not stop uiautomator2 before startup retry: %s", stop_exc)
+                    time.sleep(1)
+                    continue
+            else:
+                self._u2 = handle
+                return
 
-    def _via_u2(self, label: str, call: Callable[[Any], Any]) -> tuple[bool, Any]:
-        """Run ``call`` on uiautomator2 if it is active; disable it for good on failure."""
-        if self._u2 is None:
-            return False, None
         try:
-            return True, _call_with_timeout(lambda: call(self._u2), _DEVICE_CALL_TIMEOUT)
+            self._stop_uiautomator2_on_device()
+        except DeviceError as stop_exc:
+            logger.warning("Could not stop uiautomator2 before plain-ADB fallback: %s", stop_exc)
+        logger.warning(
+            "Could not start uiautomator2 after 2 attempts (%s); falling back to plain ADB, "
+            "which is slower. Run `phil doctor` to check your setup.",
+            last_error,
+        )
+
+    def retry_uiautomator2(self) -> bool:
+        """Retry uiautomator2 startup after a failed or settling-device connection."""
+        self._u2 = None
+        try:
+            self._stop_uiautomator2_on_device()
+        except DeviceError as exc:
+            logger.warning("Could not clean uiautomator2 server before retry: %s", exc)
+        self._connect_uiautomator2()
+        return self._u2 is not None
+
+    def _via_u2(
+        self,
+        label: str,
+        call: Callable[[Any], Any],
+        *,
+        timeout: float = _DEVICE_CALL_TIMEOUT,
+        restart_on_failure: bool = True,
+    ) -> tuple[bool, Any]:
+        """Run ``call`` on uiautomator2 if it is active; optionally restart it once."""
+        if self._u2 is None:
+            if self._prefer_u2:
+                self.retry_uiautomator2()
+            if self._u2 is None:
+                return False, None
+        try:
+            return True, _call_with_timeout(lambda: call(self._u2), timeout)
         except Exception as exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
             logger.warning(
-                "uiautomator2 %s failed (%s); switching to plain ADB for this session.",
+                "uiautomator2 %s failed (%s)%s",
                 label,
                 exc,
+                "; restarting service" if restart_on_failure else "; switching to plain ADB",
             )
+            if restart_on_failure:
+                try:
+                    logger.info("Restarting uiautomator2 service after %s failure.", label)
+                    reset = getattr(self._u2, "reset_uiautomator", None)
+                    if callable(reset):
+                        _call_with_timeout(reset, timeout)
+                    else:
+                        stop = getattr(self._u2, "stop_uiautomator", None)
+                        start = getattr(self._u2, "start_uiautomator", None)
+                        if callable(stop):
+                            _call_with_timeout(stop, timeout)
+                        if callable(start):
+                            _call_with_timeout(start, timeout)
+                        else:
+                            raise RuntimeError("uiautomator2 has no service restart method")
+                    return True, _call_with_timeout(lambda: call(self._u2), timeout)
+                except Exception as retry_exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
+                    logger.warning(
+                        "uiautomator2 %s retry after restart failed (%s); switching to plain ADB.",
+                        label,
+                        retry_exc,
+                    )
+            try:
+                stop = getattr(self._u2, "stop_uiautomator", None)
+                if callable(stop):
+                    _call_with_timeout(stop, timeout)
+            except Exception as stop_exc:  # noqa: BLE001 - uiautomator2 raises many unrelated types
+                logger.warning("Could not stop uiautomator2 before ADB fallback: %s", stop_exc)
+            try:
+                self._stop_uiautomator2_on_device()
+            except DeviceError as stop_exc:
+                logger.warning("Could not confirm uiautomator2 stopped before ADB fallback: %s", stop_exc)
             self._u2 = None
             return False, None
 
     def _adb(self, *args: str, timeout: float = _COMMAND_TIMEOUT) -> str:
         prefix = ["-s", self._serial] if self._serial else []
         return _run_adb(self._adb_path, [*prefix, *args], timeout)
+
+    def _stop_uiautomator2_on_device(self) -> None:
+        """Stop the device uiautomator2 server and verify it is no longer running."""
+        for attempt in range(1, 4):
+            for package in (
+                "com.github.uiautomator",
+                "com.github.uiautomator.test",
+            ):
+                try:
+                    self._adb("shell", "am", "force-stop", package)
+                except DeviceError as exc:
+                    logger.warning(
+                        "Could not force-stop %s (attempt %d/3): %s",
+                        package,
+                        attempt,
+                        exc,
+                    )
+            time.sleep(0.5)
+            try:
+                processes = self._adb("shell", "ps", "-A")
+            except DeviceError as exc:
+                logger.warning("Could not confirm uiautomator2 stopped: %s", exc)
+                continue
+            lowered = processes.casefold()
+            running = [
+                marker
+                for marker in (
+                    "com.github.uiautomator",
+                    "atx-agent",
+                )
+                if marker in lowered
+            ]
+            if not running:
+                logger.info("Confirmed uiautomator2 server process is gone.")
+                return
+            logger.info(
+                "uiautomator2 server is still running (attempt %d/3): %s",
+                attempt,
+                ", ".join(running),
+            )
+        raise DeviceError("uiautomator2 server process is still running after 3 stop attempts")
 
     # ---------------------------------------------------------------- sensing
 
@@ -377,7 +500,12 @@ class Device:
         Raises:
             DeviceError: if the screen cannot be read.
         """
-        ok, xml = self._via_u2("dump", lambda d: d.dump_hierarchy())
+        ok, xml = self._via_u2(
+            "dump",
+            lambda d: d.dump_hierarchy(),
+            timeout=_DEVICE_DUMP_TIMEOUT,
+            restart_on_failure=True,
+        )
         if ok and isinstance(xml, str) and xml.strip():
             return xml
         return self._dump_via_adb()
@@ -762,6 +890,7 @@ class Device:
         return completed.stdout
 
     def _dump_via_adb(self) -> str:
+        self._stop_uiautomator2_on_device()
         last_error = "no output"
         for attempt in range(1, _DUMP_ATTEMPTS + 1):
             try:

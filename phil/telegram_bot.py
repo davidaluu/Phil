@@ -1141,6 +1141,7 @@ class TelegramRuntime:
             list_summary,
             parse_time,
             parse_time_ampm,
+            available_avds,
         )
         state = self._schedule_setup[user_id]
         step = state.get("step")
@@ -1233,6 +1234,14 @@ class TelegramRuntime:
                 await self._send_message(chat_id, "Device?\n1 Phone\n2 Emulator")
                 return
             state["device"] = "phone" if text == "1" else "emulator"
+            avds = available_avds()
+            if len(avds) > 1:
+                state["avds"] = avds
+                state["step"] = "avd"
+                choices = "\n".join(f"{n} {name}" for n, name in enumerate(avds, 1))
+                await self._send_message(chat_id, f"Which AVD?\n{choices}")
+                return
+            state["avd"] = avds[0] if len(avds) == 1 else None
             state["step"] = "confirm"
             scheduled = state["scheduled"]
             last_run = state["last_run"]
@@ -1258,6 +1267,36 @@ class TelegramRuntime:
                 f"Last run: {last_text}\n"
                 "Confirm? Reply yes or no.",
             )
+        elif step == "avd":
+            try:
+                avd_index = int(text)
+            except ValueError:
+                await self._send_message(chat_id, "Choose an AVD by number.")
+                return
+            avds = state.get("avds", [])
+            if avd_index < 1 or avd_index > len(avds):
+                await self._send_message(chat_id, "Choose an AVD by number.")
+                return
+            state["avd"] = avds[avd_index - 1]
+            state["step"] = "confirm"
+            scheduled = state["scheduled"]
+            last_run = state["last_run"]
+            frequency = state["frequency"]
+            frequency_text = (
+                "Once" if frequency == "once"
+                else "Every day" if frequency == "daily"
+                else f"For {frequency.replace('days:', '')} days"
+            )
+            last_text = "no end date" if last_run is None else last_run.strftime("%a %b %d, %Y at %I:%M %p")
+            await self._send_message(
+                chat_id,
+                f"Summary\nTask: {state['task']}\nTime: {format_time(state['time_code'])}\n"
+                f"Frequency: {frequency_text}\n"
+                f"Device: {'Phone' if state['device'] == 'phone' else 'Emulator'}\n"
+                f"AVD: {state['avd']}\n"
+                f"First run: {scheduled.strftime('%a %b %d, %Y at %I:%M %p')}\n"
+                f"Last run: {last_text}\nConfirm? Reply yes or no.",
+            )
         elif step == "confirm":
             if text.lower() not in {"y", "yes", "n", "no"}:
                 await self._send_message(chat_id, "Confirm? Reply yes or no.")
@@ -1272,6 +1311,7 @@ class TelegramRuntime:
                 state["last_run"],
                 state["frequency"],
                 state["device"],
+                state.get("avd"),
             )
             if ensure_launchagent_from_settings(self.settings):
                 await self._send_message(chat_id, f"Scheduled: {item['task']}")

@@ -54,6 +54,7 @@ class Settings:
     device_serial: str | None = None
     adb_path: str = "adb"
     emulator_boot_timeout: float = 180.0
+    default_avd: str | None = None
     use_uiautomator2: bool = True
     ignored_packages: tuple[str, ...] = _DEFAULT_IGNORED_PACKAGES
     log_level: str = "INFO"
@@ -287,6 +288,7 @@ def load_settings(
         max_retries=_read_number("MAX_RETRIES", 2, int, minimum=0, maximum=10),
         device_serial=_read("DEVICE_SERIAL"),
         adb_path=_read("ADB_PATH") or "adb",
+        default_avd=_read("DEFAULT_AVD"),
         emulator_boot_timeout=_read_number(
             "EMULATOR_BOOT_TIMEOUT", 180.0, float, minimum=30.0, maximum=900.0
         ),

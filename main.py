@@ -50,6 +50,10 @@ _EXIT_WORDS = frozenset({"/exit", "/quit", "/q"})
 logger = logging.getLogger("phil.main")
 
 
+def _device_label(serial: str | None) -> str:
+    return "emulator" if serial and serial.startswith("emulator-") else "real phone"
+
+
 def _positive_int(raw: str) -> int:
     try:
         value = int(raw)
@@ -361,6 +365,7 @@ def _schedule_wizard(settings: Settings) -> None:
         load_tasks,
         parse_time,
         parse_time_ampm,
+        available_avds,
     )
     try:
         from phil.telegram_bot import PairingStore
@@ -442,6 +447,22 @@ def _schedule_wizard(settings: Settings) -> None:
         else:
             print("Schedule cancelled: choose Phone or Emulator.")
             return
+        avds = available_avds()
+        avd = avds[0] if len(avds) == 1 else None
+        if len(avds) > 1:
+            print("Which AVD?")
+            for number, name in enumerate(avds, 1):
+                print(f"  {number}. {name}")
+            avd_choice = input("Choose an AVD? ").strip()
+            try:
+                avd_index = int(avd_choice)
+            except ValueError:
+                print("Schedule cancelled: choose an AVD.")
+                return
+            if avd_index < 1 or avd_index > len(avds):
+                print("Schedule cancelled: choose an AVD.")
+                return
+            avd = avds[avd_index - 1]
 
         first_text = scheduled.strftime("%a %b %d, %Y at %I:%M %p")
         if last_run is None:
@@ -454,6 +475,7 @@ def _schedule_wizard(settings: Settings) -> None:
             f"Time: {format_time(time_code)}\n"
             f"Frequency: {'Once' if frequency == 'once' else 'Every day' if frequency == 'daily' else frequency.replace('days:', 'For ') + ' days'}\n"
             f"Device: {'Phone' if device == 'phone' else 'Emulator'}\n"
+            f"AVD: {avd or 'not configured'}\n"
             f"First run: {first_text}\n"
             f"Last run: {last_text}"
         )
@@ -461,7 +483,7 @@ def _schedule_wizard(settings: Settings) -> None:
         if answer not in {"y", "yes"}:
             print("Schedule cancelled.")
             return
-        item = add_task(task, scheduled, last_run, frequency, device)
+        item = add_task(task, scheduled, last_run, frequency, device, avd)
         if ensure_launchagent_from_settings(settings):
             print(f"Scheduled task #{len(load_tasks())}: {item['task']}")
         else:
@@ -740,6 +762,7 @@ def _switch_to_emulator(agent: Agent, adb_path: str, argument: str) -> bool:
             adb_path,
             avd_name,
             getattr(agent._settings, "emulator_boot_timeout", 180),
+            headless=False,
         )
         if serial is None:
             print(boot_desc)
@@ -827,7 +850,7 @@ def _interactive(
                 try:
                     agent._device.switch_serial(real_serial)
                     agent._tracker.reset()
-                    print(f"Active device: real phone ({real_serial})")
+                    print(f"Active device: {_device_label(real_serial)} ({real_serial})")
                 except DeviceError as exc:
                     print(f"Could not switch back to the real phone: {exc}")
             else:
@@ -840,7 +863,7 @@ def _interactive(
                     else:
                         agent._device.switch_serial(real)
                         agent._tracker.reset()
-                        print(f"Active device: real phone ({real})")
+                        print(f"Active device: {_device_label(real)} ({real})")
                 except DeviceError as exc:
                     print(f"Could not switch back to the real phone: {exc}")
             continue
@@ -1090,7 +1113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         device.connect()
         real_serial = device.serial
-        print(f"Active device: real phone ({device.serial})")
+        print(f"Active device: {_device_label(device.serial)} ({device.serial})")
     except DeviceError as exc:
         try:
             connected = list_devices(settings.adb_path)

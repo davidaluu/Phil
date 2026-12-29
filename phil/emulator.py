@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Phil - Phone Human Interaction Layer
 # Copyright (c) 2026 David Aluu
-"""Headless Android emulator startup and boot helpers."""
+"""Android emulator startup and boot helpers."""
 
 from __future__ import annotations
 
@@ -77,6 +77,34 @@ def _running_emulator(adb: str, avd_name: str) -> str | None:
         if result.returncode == 0 and names and names[0] == avd_name:
             return serial
     return None
+
+
+def _hidden_emulator(avd_name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["ps", "-ax", "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
+        return False
+    for line in result.stdout.splitlines():
+        parts = line.strip().split()
+        if not parts or not (parts[0] == "emulator" or parts[0].endswith("/emulator")):
+            continue
+        if "-no-window" not in parts:
+            continue
+        try:
+            avd = parts[parts.index("-avd") + 1]
+        except (ValueError, IndexError):
+            continue
+        if avd == avd_name:
+            return True
+    return False
 
 
 def _list_avds(emulator: str) -> list[str]:
@@ -182,11 +210,23 @@ def boot_emulator(
     adb: str,
     avd_name: str,
     timeout: float = 180,
+    *,
+    headless: bool = True,
 ) -> tuple[str | None, bool, str]:
     emulator = resolve_emulator_path(os.environ.get("EMULATOR_PATH", "").strip())
     if emulator is None:
         return None, False, "The emulator executable was not found."
     existing = _running_emulator(adb, avd_name)
+    if existing and not headless and _hidden_emulator(avd_name):
+        kill_emulator(adb, existing)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if _running_emulator(adb, avd_name) is None:
+                existing = None
+                break
+            time.sleep(0.2)
+        if existing:
+            return None, False, f"The hidden emulator '{avd_name}' did not finish shutting down."
     if existing:
         if not _wait_for_boot(adb, avd_name, timeout):
             return None, False, f"The running emulator '{avd_name}' did not finish booting."
@@ -204,7 +244,8 @@ def boot_emulator(
             subprocess.Popen(
                 [
                     emulator, "-avd", avd_name,
-                    "-no-window", "-no-audio", "-no-boot-anim",
+                    *(["-no-window"] if headless else []),
+                    "-no-audio", "-no-boot-anim",
                 ],
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -215,7 +256,8 @@ def boot_emulator(
 
     serial = _wait_for_boot(adb, avd_name, timeout)
     if serial:
-        return serial, True, f"Booted emulator '{avd_name}' headlessly ({serial})."
+        mode = "headlessly" if headless else "with a visible window"
+        return serial, True, f"Booted emulator '{avd_name}' {mode} ({serial})."
 
     serial = _running_emulator(adb, avd_name)
     if serial:
@@ -226,8 +268,8 @@ def boot_emulator(
             subprocess.Popen(
                 [
                     emulator, "-avd", avd_name,
-                    "-no-window", "-no-audio", "-no-boot-anim",
-                    "-no-snapshot-load",
+                    *(["-no-window"] if headless else []),
+                    "-no-audio", "-no-boot-anim", "-no-snapshot-load",
                 ],
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -238,7 +280,8 @@ def boot_emulator(
 
     serial = _wait_for_boot(adb, avd_name, timeout)
     if serial:
-        return serial, True, f"Booted emulator '{avd_name}' headlessly with cold boot ({serial})."
+        mode = "headlessly" if headless else "with a visible window"
+        return serial, True, f"Booted emulator '{avd_name}' {mode} with cold boot ({serial})."
     serial = _running_emulator(adb, avd_name)
     if serial:
         kill_emulator(adb, serial)

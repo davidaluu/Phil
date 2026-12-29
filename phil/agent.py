@@ -14,12 +14,13 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 from phil.actions import CONTROL_ACTIONS, Action, ActionError, ActionExecutor, ExecutionResult
-from phil.adb import Device, DeviceError
+from phil.adb import Device, DeviceError, KnownAppsError, load_known_apps
 from phil.config import Settings
 from phil.model import (
     ModelError,
@@ -50,6 +51,19 @@ MAX_PLAN_STEPS = 20
 HISTORY_WINDOW = 10
 MAX_CONSECUTIVE_ERRORS = 4
 _OBSERVE_RETRY_SECONDS = 1.0
+_PLAIN_SEARCH_RE = re.compile(
+    r"^(?:search|google)\s+(?P<terms>.+)$",
+    re.IGNORECASE,
+)
+_SEARCH_TRAILING_RE = re.compile(
+    r"\s+(?:and\s+)?(?:tell|find|check|show|give)\s+(?:me\s+)?(?:the\s+)?"
+    r"(?:answer|result|value|figure|information)?(?:\s+.*)?$",
+    re.IGNORECASE,
+)
+_APP_PHRASE_RE = re.compile(
+    r"\b(?:on|in|using|with|through)\s+([A-Za-z][A-Za-z0-9 ]{0,30})(?=$|[\s,.])",
+    re.IGNORECASE,
+)
 
 # Words on a button that suggest an action that is hard to undo.
 _RISKY_PATTERN = re.compile(
@@ -112,6 +126,26 @@ def _normalize_open_url(url: str) -> str:
             suffix += f"#{parsed.fragment}"
         return f"{parsed.scheme.lower()}://{host}{port}{path}{suffix}"
     return raw
+
+
+def _plain_search_url(goal: str, app_names: tuple[str, ...]) -> str | None:
+    match = _PLAIN_SEARCH_RE.match(goal.strip())
+    if match is None:
+        return None
+    terms = _SEARCH_TRAILING_RE.sub("", match.group("terms")).strip(" .?!")
+    if not terms:
+        return None
+    lowered = goal.casefold()
+    for app_name in app_names:
+        if app_name.casefold() == "x":
+            continue
+        if re.search(rf"\b{re.escape(app_name.casefold())}\b", lowered):
+            return None
+    for app_match in _APP_PHRASE_RE.finditer(goal):
+        app = app_match.group(1).strip().casefold()
+        if app not in {"google", "web", "internet", "online", "the web", "the internet"}:
+            return None
+    return "https://www.google.com/search?q=" + quote_plus(terms)
 
 
 def _is_google_search_url(url: str) -> bool:
@@ -473,6 +507,18 @@ class Agent:
         """Timing metrics for the most recent run when a plan stream was started."""
         return self._last_plan_metrics
 
+    def _plain_search_url(self, goal: str) -> str | None:
+        app_names: list[str] = []
+        try:
+            entries = load_known_apps(self._settings.known_apps_file)
+        except (KnownAppsError, OSError):
+            entries = []
+        for entry in entries:
+            app_names.append(str(entry.get("name") or ""))
+            app_names.extend(str(item) for item in entry.get("nicknames", []))
+        app_names.extend(self._device.installed_app_names)
+        return _plain_search_url(goal, tuple(name for name in app_names if name))
+
     @property
     def settle_summary(self) -> dict[str, float | int | str]:
         """Adaptive settle totals for CLI/run summaries."""
@@ -537,7 +583,16 @@ class Agent:
         self._tracker.reset()
         logger.info("Goal: %s", goal)
         try:
-            result = self._run_plan_and_loop(ctx)
+            search_url = self._plain_search_url(goal)
+            if search_url is not None:
+                try:
+                    self._device.open_url(search_url)
+                except DeviceError as exc:
+                    result = RunResult(RunStatus.FAILED, 0, f"Could not open search URL: {exc}")
+                else:
+                    result = self._run_plan_and_loop(ctx)
+            else:
+                result = self._run_plan_and_loop(ctx)
         finally:
             plan_error = self._finish_plan_stream(ctx)
             self._last_plan_metrics = self._plan_metrics(ctx)
@@ -706,6 +761,11 @@ class Agent:
             logger.warning("Agent event hook failed.")
 
     def _run_plan_and_loop(self, ctx: _RunContext) -> RunResult:
+        if self._plain_search_url(ctx.goal) is not None:
+            ctx.plan = ["open the search URL"]
+            ctx.success_criteria = ["The current Google search results contain the requested answer."]
+            self._emit(ctx, "plan", steps=list(ctx.plan))
+            return self._loop(ctx)
         if self._settings.plan_streaming:
             result = self._start_streaming_plan(ctx)
             if result is not None:
@@ -813,6 +873,7 @@ class Agent:
     ) -> None:
         parser = PlanStreamParser(max_steps=self._settings.max_plan_steps)
         call_started = time.perf_counter()
+        call_started_at = datetime.now(timezone.utc).isoformat()
 
         def publish_step(step: str) -> None:
             if ctx.streaming_detached:
@@ -921,6 +982,12 @@ class Agent:
                     f"Streaming planner failed: {exc}"
                 ),
                 model_call_seconds=time.perf_counter() - call_started,
+            )
+        finally:
+            logger.info(
+                "TIMING model-call purpose=planner-stream started=%s duration=%.3fs",
+                call_started_at,
+                time.perf_counter() - call_started,
             )
 
     @staticmethod
@@ -1137,6 +1204,12 @@ class Agent:
             },
             "guards": guards,
         }
+        logger.info(
+            "TIMING action name=%s started=%s duration=%.3fs",
+            action.name,
+            datetime.now(timezone.utc).isoformat(),
+            time.perf_counter() - started_perf,
+        )
         if screen_after is not None:
             step["screen_after"] = screen_after
         previous_steps = self._recorder.record["steps"]
@@ -1177,6 +1250,7 @@ class Agent:
         images: list[bytes] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
+        started_at = datetime.now(timezone.utc).isoformat()
         try:
             payload = self._model.complete_json(
                 system_prompt, user_prompt, model=model, images=images
@@ -1194,6 +1268,12 @@ class Agent:
                     tokens_in=prompt_tokens,
                     tokens_out=int(usage.get("output_tokens", 0) or 0),
                 )
+            logger.info(
+                "TIMING model-call purpose=%s started=%s duration=%.3fs",
+                purpose,
+                started_at,
+                time.perf_counter() - started,
+            )
 
     def _vision_can_capture(self, ctx: _RunContext) -> bool:
         return (
@@ -1343,6 +1423,7 @@ class Agent:
         )
         model = self._settings.summary_model_name or self._settings.model_name
         started = time.perf_counter()
+        started_at = datetime.now(timezone.utc).isoformat()
         try:
             if hasattr(self._model, "complete"):
                 text = self._model.complete(
@@ -1372,6 +1453,12 @@ class Agent:
         except Exception as exc:
             logger.warning("Could not create AI run summary; using fallback: %s", exc)
             return None
+        finally:
+            logger.info(
+                "TIMING model-call purpose=summary started=%s duration=%.3fs",
+                started_at,
+                time.perf_counter() - started,
+            )
 
     def _why_recorded(self, ctx: _RunContext | None, result: RunResult) -> dict[str, Any]:
         if result.success:
@@ -1618,7 +1705,8 @@ class Agent:
 
         if status == "satisfied" and evidence_list and not remaining_list:
             logger.info("[PHIL] Goal completed successfully.")
-            return RunResult(RunStatus.COMPLETED, step, reason or "Verified: the original goal was achieved.")
+            answer = "; ".join(evidence_list)
+            return RunResult(RunStatus.COMPLETED, step, answer or reason or "Verified: the original goal was achieved.")
         if status == "incomplete":
             missing = "; ".join(remaining_list) or reason or "The original goal remains incomplete."
             replan_result = self._replan(ctx, screen, step, missing)
@@ -1735,6 +1823,8 @@ class Agent:
 
     def _observe(self, ctx: _RunContext) -> ScreenState | RunResult | None:
         """Read the screen. Returns None to retry, or a RunResult to stop."""
+        started_at = datetime.now(timezone.utc).isoformat()
+        started_perf = time.perf_counter()
         try:
             now = time.monotonic()
             if (
@@ -1754,6 +1844,12 @@ class Agent:
                 return failure
             self._cooperative_sleep(_OBSERVE_RETRY_SECONDS)
             return None
+        finally:
+            logger.info(
+                "TIMING screen-read started=%s duration=%.3fs",
+                started_at,
+                time.perf_counter() - started_perf,
+            )
 
     def _decide(
         self, ctx: _RunContext, screen: ScreenState, step: int
